@@ -1,27 +1,29 @@
 from db.connection import run_query, execute_query
 
 def get_momentum(quarter: str, min_holders: int = 5, limit: int = 30):
-    return run_query(f"""
+    return run_query("""
         SELECT cusip, ticker, holder_count, holder_change,
                holder_change_pct, hhi, total_shares, total_value
         FROM momentum_summary
-        WHERE quarter = '{quarter}'
-          AND holder_count >= {min_holders}
+        WHERE quarter = ?
+          AND holder_count >= ?
         ORDER BY holder_change DESC
-        LIMIT {limit}
-    """)
+        LIMIT ?
+    """, [quarter, min_holders, limit])
 
 def get_screened(quarter: str):
-    return run_query(f"SELECT * FROM screened_momentum WHERE quarter = '{quarter}'")
+    return run_query(
+        "SELECT * FROM screened_momentum WHERE quarter = ?", [quarter]
+    )
 
 def get_history(ticker: str, periods: int = 8):
-    return run_query(f"""
+    return run_query("""
         SELECT quarter, holder_count, holder_change, holder_change_pct
         FROM momentum_summary
-        WHERE ticker = '{ticker}'
+        WHERE ticker = ?
         ORDER BY quarter DESC
-        LIMIT {periods}
-    """)
+        LIMIT ?
+    """, [ticker.upper(), periods])
 
 def get_stats():
     return run_query("""
@@ -32,18 +34,22 @@ def get_stats():
     """)
 
 def get_manager_holdings(cik: str):
-    return run_query(f"""
+    return run_query("""
         SELECT cusip, ticker, quarter, shares, value
         FROM holdings_dim
-        WHERE cik = '{cik}' AND is_current = TRUE
+        WHERE cik = ? AND is_current = TRUE
         ORDER BY value DESC
-    """)
+    """, [cik])
 
 def get_new_positions(quarter: str):
-    return run_query(f"SELECT * FROM new_positions WHERE quarter = '{quarter}'")
+    return run_query(
+        "SELECT * FROM new_positions WHERE quarter = ?", [quarter]
+    )
 
 def get_top_accumulated(quarter: str):
-    return run_query(f"SELECT * FROM top_accumulated WHERE quarter = '{quarter}'")
+    return run_query(
+        "SELECT * FROM top_accumulated WHERE quarter = ?", [quarter]
+    )
 
 
 # =============================================================================
@@ -54,53 +60,54 @@ def get_holder_counts(ticker: str = None, cusip: str = None,
                       start_year: int = None, end_year: int = None):
     """Get unique holder counts per stock per quarter (legacy interface)."""
     conditions = []
+    params = []
     if ticker:
-        conditions.append(f"ticker = '{ticker.upper()}'")
+        conditions.append("ticker = ?")
+        params.append(ticker.upper())
     if cusip:
-        conditions.append(f"cusip = '{cusip}'")
+        conditions.append("cusip = ?")
+        params.append(cusip)
     if start_year:
-        conditions.append(f"CAST(SUBSTR(quarter, 3, 2) AS INTEGER) + 2000 >= {start_year}")
+        conditions.append("CAST(SUBSTR(quarter, 3, 2) AS INTEGER) + 2000 >= ?")
+        params.append(start_year)
     if end_year:
-        conditions.append(f"CAST(SUBSTR(quarter, 3, 2) AS INTEGER) + 2000 <= {end_year}")
-    
+        conditions.append("CAST(SUBSTR(quarter, 3, 2) AS INTEGER) + 2000 <= ?")
+        params.append(end_year)
+
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    return execute_query(f"""
-        SELECT * FROM holder_counts
-        {where}
-        ORDER BY quarter
-    """)
+    return execute_query(f"SELECT * FROM holder_counts {where} ORDER BY quarter", tuple(params))
 
 
 def get_momentum_pct(year: int, quarter: int, min_holders: int = 5, limit: int = 50):
     """Get stocks with biggest percentage increase in holders."""
     q_str = f"{quarter}Q{str(year)[-2:]}"
-    return run_query(f"""
+    return run_query("""
         SELECT * FROM momentum_summary
-        WHERE quarter = '{q_str}'
-          AND holder_count >= {min_holders}
+        WHERE quarter = ?
+          AND holder_count >= ?
           AND holder_change_pct > 0
         ORDER BY holder_change_pct DESC
-        LIMIT {limit}
-    """)
+        LIMIT ?
+    """, [q_str, min_holders, limit])
 
 
 def get_stock_history(ticker: str, periods: int = 8):
     """Get full ownership timeline for a stock (last N quarters)."""
-    return execute_query(f"""
+    return execute_query("""
         SELECT * FROM holder_counts
-        WHERE ticker = '{ticker.upper()}'
+        WHERE ticker = ?
         ORDER BY quarter DESC
-        LIMIT {periods}
-    """)
+        LIMIT ?
+    """, (ticker.upper(), periods))
 
 
 def get_concentration_score(cusip: str, year: int, quarter: int) -> dict:
-    """Calculate Herfindahl index for holder concentration."""
+    """Return Herfindahl index for holder concentration from the pre-computed view."""
     q_str = f"{quarter}Q{str(year)[-2:]}"
-    result = run_query(f"""
+    result = run_query("""
         SELECT hhi FROM holder_counts
-        WHERE cusip = '{cusip}' AND quarter = '{q_str}'
-    """)
+        WHERE cusip = ? AND quarter = ?
+    """, [cusip, q_str])
     if result.empty:
         return {"num_holders": 0, "herfindahl_index": None}
     return {"num_holders": 0, "herfindahl_index": result.iloc[0]["hhi"]}

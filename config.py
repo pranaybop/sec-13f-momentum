@@ -27,14 +27,14 @@ QUARTER_END_DAYS = {1: 31, 2: 30, 3: 30, 4: 31}
 FILING_DEADLINE_DAYS = 45
 
 # DuckDB
-DB_PATH = "data/sec_13f.duckdb"
+DB_PATH = str(PROJECT_DIR / "data" / "sec_13f.duckdb")
 
 # Parquet staging directory
-PARQUET_STAGING_DIR = "data/staging"
+PARQUET_STAGING_DIR = str(PROJECT_DIR / "data" / "staging")
 
 # Airflow
 AIRFLOW_DAG_ID = "sec_13f_duckdb"
 
 # Ensure directories exist
 os.makedirs(PARQUET_STAGING_DIR, exist_ok=True)
-os.makedirs("data", exist_ok=True)
+os.makedirs(str(DATA_DIR), exist_ok=True)

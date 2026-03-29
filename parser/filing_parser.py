@@ -59,13 +59,16 @@ def parse_13f_xml_file(filepath: str | Path) -> list[dict]:
     return parse_13f_xml(content)
 
 
-def parse_all(xml_paths: list) -> list[str]:
+def parse_all(xml_paths: list, cik: str = "", report_date: str = None) -> list[str]:
     """Parse multiple XML files and return list of parquet paths."""
     all_records = []
     for xml_path in xml_paths:
         records = parse_13f_xml_file(xml_path)
+        for r in records:
+            r.setdefault("cik", cik)
+            r.setdefault("report_date", report_date)
         all_records.extend(records)
-    
+
     if all_records:
         quarter = _infer_quarter_from_path(xml_paths[0])
         parquet_path = save_holdings_to_parquet(all_records, quarter)
@@ -73,7 +76,8 @@ def parse_all(xml_paths: list) -> list[str]:
     return []
 
 
-def save_holdings_to_parquet(records: list[dict], quarter: str) -> str:
+def save_holdings_to_parquet(records: list[dict], quarter: str,
+                              cik: str = "", report_date: str = None) -> str:
     """
     Save parsed holdings records to a Parquet file.
     Returns the path to the written file.
@@ -84,21 +88,18 @@ def save_holdings_to_parquet(records: list[dict], quarter: str) -> str:
     df["ticker"]       = df.get("ticker", pd.Series([""] * len(df))).fillna("")
     df["company_name"] = df.get("name_of_issuer", pd.Series([""] * len(df))).fillna("")
     df["quarter"]      = quarter
+    df["cik"]          = df["cik"].fillna(cik) if "cik" in df.columns else cik
+    df["report_date"]  = df["report_date"].fillna(report_date) if "report_date" in df.columns else report_date
 
-    # Rename columns to match schema
-    df = df.rename(columns={
-        "cusip": "cusip",
-        "name_of_issuer": "company_name"
-    })
-    
-    # Select only required columns
     output_df = pd.DataFrame({
-        "cusip": df["cusip"],
-        "ticker": df["ticker"],
+        "cik":         df["cik"],
+        "cusip":       df["cusip"],
+        "ticker":      df["ticker"],
         "company_name": df["company_name"],
-        "shares": df["shares"],
-        "value": df["value"],
-        "quarter": df["quarter"]
+        "shares":      df["shares"],
+        "value":       df["value"],
+        "quarter":     df["quarter"],
+        "report_date": pd.to_datetime(df["report_date"], errors="coerce"),
     })
 
     out_path = os.path.join(PARQUET_STAGING_DIR, f"holdings_{quarter}.parquet")
@@ -108,15 +109,17 @@ def save_holdings_to_parquet(records: list[dict], quarter: str) -> str:
 
 
 def _infer_quarter_from_path(xml_path: str) -> str:
-    """Infer quarter string from XML path."""
+    """Infer quarter string from XML path. Raises ValueError if it can't be determined."""
     import re
-    # Try to extract year and quarter from path
     match = re.search(r'(\d{4})[_-]?Q?(\d)', xml_path)
     if match:
-        year = match.group(1)[-2:]  # Last 2 digits
+        year = match.group(1)[-2:]
         quarter = match.group(2)
         return f"{quarter}Q{year}"
-    return "4Q25"  # Default fallback
+    raise ValueError(
+        f"Cannot infer quarter from path: '{xml_path}'. "
+        "Expected path to contain a year and quarter number, e.g. '2025Q4' or '2025_4'."
+    )
 
 
 def _text(parent, tag: str) -> str | None:

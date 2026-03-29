@@ -2,7 +2,6 @@ CREATE OR REPLACE VIEW holder_counts AS
 WITH base AS (
     SELECT
         cusip,
-        ticker,
         quarter,
         cik,
         shares,
@@ -13,26 +12,26 @@ WITH base AS (
 agg AS (
     SELECT
         cusip,
-        ticker,
         quarter,
-        COUNT(DISTINCT cik) AS holder_count,
-        SUM(shares) AS total_shares_sum,
-        SUM(value) AS total_value
+        ANY_VALUE(ticker)      AS ticker,
+        COUNT(DISTINCT cik)    AS holder_count,
+        SUM(shares)            AS total_shares_sum,
+        SUM(value)             AS total_value
     FROM holdings_dim
     WHERE is_current = TRUE
-    GROUP BY cusip, ticker, quarter
+    GROUP BY cusip, quarter
 )
 SELECT
-    b.cusip,
-    b.ticker,
-    b.quarter,
+    a.cusip,
+    a.ticker,
+    a.quarter,
     a.holder_count,
     a.total_shares_sum AS total_shares,
     a.total_value,
     SUM(POWER(b.shares::DOUBLE / NULLIF(a.total_shares_sum, 0), 2)) AS hhi
 FROM base b
-JOIN agg a ON b.cusip = a.cusip AND b.ticker = a.ticker AND b.quarter = a.quarter
-GROUP BY b.cusip, b.ticker, b.quarter, a.holder_count, a.total_shares_sum, a.total_value;
+JOIN agg a ON b.cusip = a.cusip AND b.quarter = a.quarter
+GROUP BY a.cusip, a.ticker, a.quarter, a.holder_count, a.total_shares_sum, a.total_value;
 
 CREATE OR REPLACE VIEW momentum_summary AS
 WITH lagged AS (

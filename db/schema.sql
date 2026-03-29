@@ -57,9 +57,47 @@ CREATE TABLE IF NOT EXISTS filings_index (
     loaded_at        TIMESTAMP DEFAULT current_timestamp
 );
 
+-- VIC (Value Investors Club) ideas
+CREATE SEQUENCE IF NOT EXISTS vic_ideas_seq;
+
+CREATE TABLE IF NOT EXISTS vic_ideas (
+    id           BIGINT  DEFAULT nextval('vic_ideas_seq') PRIMARY KEY,
+    vic_id       INTEGER UNIQUE NOT NULL,   -- VIC's internal idea ID (dedup key)
+    ticker       VARCHAR NOT NULL,
+    company_name VARCHAR,
+    author       VARCHAR,
+    publish_date DATE,
+    idea_type    VARCHAR,                   -- 'LONG' or 'SHORT'
+    summary      VARCHAR,
+    url          VARCHAR,
+    rating       DOUBLE,
+    loaded_at    TIMESTAMP DEFAULT current_timestamp
+);
+
+-- Compatibility view so edgar.py can check for already-downloaded filings
+-- edgar.py queries: SELECT accession_number FROM filings WHERE year = ? AND quarter = ?
+CREATE OR REPLACE VIEW filings AS
+SELECT
+    accession_number,
+    cik,
+    CAST(SUBSTR(quarter, 3, 2) AS INTEGER) + 2000 AS year,
+    CAST(SUBSTR(quarter, 1, 1) AS INTEGER)         AS quarter,
+    quarter                                         AS quarter_str,
+    report_date,
+    filed_date                                      AS filing_date,
+    form_type,
+    loaded_at
+FROM filings_index;
+
 -- Indexes
-CREATE INDEX IF NOT EXISTS idx_holdings_dim_cusip    ON holdings_dim (cusip, is_current);
+CREATE INDEX IF NOT EXISTS idx_vic_ideas_ticker ON vic_ideas (ticker);
+CREATE INDEX IF NOT EXISTS idx_vic_ideas_date   ON vic_ideas (publish_date);
+-- Note: is_current is intentionally excluded from indexes — DuckDB has a bug
+-- where UPDATEing a column that is part of a composite index key corrupts the
+-- index. Since SCD2 updates is_current, we index only the non-mutated columns.
+CREATE INDEX IF NOT EXISTS idx_holdings_dim_cusip    ON holdings_dim (cusip);
+CREATE INDEX IF NOT EXISTS idx_holdings_dim_is_current ON holdings_dim (is_current);
 CREATE INDEX IF NOT EXISTS idx_holdings_dim_quarter  ON holdings_dim (quarter);
 CREATE INDEX IF NOT EXISTS idx_holdings_dim_cik      ON holdings_dim (cik, quarter);
 CREATE INDEX IF NOT EXISTS idx_holdings_raw_quarter  ON holdings_raw (quarter, cusip);
-CREATE INDEX IF NOT EXISTS idx_securities_cusip      ON securities_dim (cusip, is_current);
+CREATE INDEX IF NOT EXISTS idx_securities_cusip      ON securities_dim (cusip);

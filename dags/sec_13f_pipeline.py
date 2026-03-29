@@ -39,16 +39,13 @@ def sec_13f_pipeline():
         from config import DB_PATH
         con = duckdb.connect(DB_PATH)
         for path in parquet_paths:
-            con.execute(f"""
+            con.execute("""
                 INSERT INTO holdings_raw
-                SELECT * FROM read_parquet('{path}')
-                WHERE cusip NOT IN (
-                    SELECT DISTINCT cusip FROM holdings_raw
-                    WHERE quarter = (
-                        SELECT DISTINCT quarter FROM read_parquet('{path}') LIMIT 1
-                    )
+                SELECT * FROM read_parquet(?)
+                WHERE (cik, cusip, quarter) NOT IN (
+                    SELECT cik, cusip, quarter FROM holdings_raw
                 )
-            """)
+            """, [path])
         con.close()
         return parquet_paths
 
@@ -60,9 +57,11 @@ def sec_13f_pipeline():
     @task
     def refresh_views():
         import duckdb
+        from pathlib import Path
         from config import DB_PATH
+        views_sql = Path(__file__).parent.parent / "db" / "views.sql"
         con = duckdb.connect(DB_PATH)
-        con.execute(open("db/views.sql").read())
+        con.execute(views_sql.read_text())
         con.close()
 
     urls     = detect_new_filings()

@@ -31,6 +31,12 @@ from parser.cusip_mapper import update_securities_from_holdings
 import pandas as pd
 
 
+def _progress(current, total, company, skipped=False):
+    if current % 100 == 0 or current == total:
+        status = "skipped" if skipped else "processed"
+        print(f"  [{current}/{total}] {status}: {company}", flush=True)
+
+
 def parse_quarter_str(q_str: str) -> tuple[int, int]:
     """Parse quarter string like '4Q25' or '4Q2025' into (year, quarter)."""
     q_str = q_str.strip().upper()
@@ -83,43 +89,88 @@ def print_df(df: pd.DataFrame, max_rows: int = 50):
 def cmd_init(args):
     from db.connection import init_db
     import duckdb
+    from pathlib import Path
     from config import DB_PATH
     init_db()
+    views_sql = Path(__file__).parent / "db" / "views.sql"
     con = duckdb.connect(DB_PATH)
-    con.execute(open("db/views.sql").read())
+    con.execute(views_sql.read_text())
     con.close()
     print("Views created.")
 
 
-def cmd_download(args):
-    if args.all:
-        download_all()
-    elif args.recent:
-        download_recent(args.recent)
-    elif args.quarter:
-        year, quarter = parse_quarter_str(args.quarter)
-        download_quarter(year, quarter)
-        # After download, load parquet and run SCD2
-        from db.scd2 import run_scd2_merge
-        import duckdb
-        from config import DB_PATH, PARQUET_STAGING_DIR
-        import os
-        parquet_files = [f for f in os.listdir(PARQUET_STAGING_DIR) if f.endswith('.parquet')]
-        if parquet_files:
-            con = duckdb.connect(DB_PATH)
-            for pf in parquet_files:
-                parquet_path = os.path.join(PARQUET_STAGING_DIR, pf)
-                con.execute(f"INSERT INTO holdings_raw SELECT * FROM read_parquet('{parquet_path}')")
-            con.close()
-        run_scd2_merge()
-        con = duckdb.connect(DB_PATH)
-        con.execute(open("db/views.sql").read())
+def _load_parquet_and_refresh(quarter_str: str = None):
+    """Load staged parquet file(s) into holdings_raw, run SCD2, and refresh views."""
+    import duckdb
+    import os
+    from pathlib import Path
+    from db.scd2 import run_scd2_merge
+    from config import DB_PATH, PARQUET_STAGING_DIR
+
+    views_sql = Path(__file__).parent / "db" / "views.sql"
+    con = duckdb.connect(DB_PATH)
+    try:
+        if quarter_str:
+            # Load only the parquet file for this specific quarter
+            parquet_path = os.path.join(PARQUET_STAGING_DIR, f"holdings_{quarter_str}.parquet")
+            if os.path.exists(parquet_path):
+                con.execute("""
+                    INSERT INTO holdings_raw
+                    SELECT * FROM read_parquet(?)
+                    WHERE (cik, cusip, quarter) NOT IN (
+                        SELECT cik, cusip, quarter FROM holdings_raw WHERE quarter = ?
+                    )
+                """, [parquet_path, quarter_str])
+            else:
+                print(f"[Warning] No parquet file found for {quarter_str} at {parquet_path}")
+        else:
+            # Load all parquet files in staging
+            for fname in sorted(os.listdir(PARQUET_STAGING_DIR)):
+                if not fname.endswith(".parquet"):
+                    continue
+                parquet_path = os.path.join(PARQUET_STAGING_DIR, fname)
+                con.execute("""
+                    INSERT INTO holdings_raw
+                    SELECT * FROM read_parquet(?)
+                    WHERE (cik, cusip, quarter) NOT IN (
+                        SELECT cik, cusip, quarter FROM holdings_raw
+                    )
+                """, [parquet_path])
+        con.execute(views_sql.read_text())
+    finally:
         con.close()
-    elif args.year and args.q:
-        download_quarter(args.year, args.q)
-    else:
-        print("Specify --quarter 4Q25, --recent N, or --all")
-        sys.exit(1)
+
+    run_scd2_merge(quarter=quarter_str)
+
+    con = duckdb.connect(DB_PATH)
+    try:
+        con.execute(views_sql.read_text())
+    finally:
+        con.close()
+
+
+def cmd_download(args):
+    from db.connection import open_persistent_conn, close_persistent_conn
+    open_persistent_conn()
+    try:
+        if args.all:
+            download_all()
+            _load_parquet_and_refresh()
+        elif args.recent:
+            download_recent(args.recent)
+            _load_parquet_and_refresh()
+        elif args.quarter:
+            year, q = parse_quarter_str(args.quarter)
+            download_quarter(year, q, progress_callback=_progress)
+            _load_parquet_and_refresh(quarter_str=args.quarter.strip().upper())
+        elif args.year and args.q:
+            download_quarter(args.year, args.q, progress_callback=_progress)
+            _load_parquet_and_refresh(quarter_str=f"{args.q}Q{str(args.year)[-2:]}")
+        else:
+            print("Specify --quarter 4Q25, --recent N, or --all")
+            sys.exit(1)
+    finally:
+        close_persistent_conn()
 
 
 def cmd_momentum(args):
@@ -167,7 +218,8 @@ def cmd_screen(args):
     quarter = args.quarter.strip().upper()
     df = get_screened(quarter)
     print(f"\nMomentum Screen: {args.quarter}")
-    print(f"Filters: min holders, min change, max HHI\n")
+    print(f"Filters: min {args.min_holders} holders, min {args.min_change} new, "
+          f"max HHI {args.max_hhi}\n")
     print_df(df)
 
 
