@@ -5,6 +5,10 @@ venv/
 .env
 data/
 *.db
+data/sec_13f.duckdb
+data/sec_13f.duckdb.wal
+data/staging/
+*.parquet
 .DS_Store
 *.egg-info/
 dist/

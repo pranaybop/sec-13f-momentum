@@ -24,15 +24,9 @@ import argparse
 # Add project root to path
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
 
-from db.connection import init_db, execute_query
-from db.queries import (
-    get_holder_counts, get_momentum, get_stock_history,
-    get_manager_holdings, get_db_stats,
-)
+from db.queries import get_stats, get_momentum, get_history, get_screened, get_manager_holdings
 from downloader.edgar import download_quarter, download_all, download_recent
-from analysis.momentum import (
-    momentum_report, holder_timeseries, screen_momentum,
-)
+from analysis.momentum import momentum_report, holder_timeseries, screen_momentum
 from parser.cusip_mapper import update_securities_from_holdings
 import pandas as pd
 
@@ -68,6 +62,11 @@ def parse_quarter_str(q_str: str) -> tuple[int, int]:
     raise ValueError(f"Invalid quarter format: '{q_str}'. Use format like 4Q25 or 4Q2025")
 
 
+def quarter_str(year: int, quarter: int) -> str:
+    """Convert (year, quarter) to quarter string like '4Q25'."""
+    return f"{quarter}Q{str(year)[-2:]}"
+
+
 def print_df(df: pd.DataFrame, max_rows: int = 50):
     """Print a DataFrame in a readable format."""
     if df.empty:
@@ -82,7 +81,14 @@ def print_df(df: pd.DataFrame, max_rows: int = 50):
 
 
 def cmd_init(args):
+    from db.connection import init_db
+    import duckdb
+    from config import DB_PATH
     init_db()
+    con = duckdb.connect(DB_PATH)
+    con.execute(open("db/views.sql").read())
+    con.close()
+    print("Views created.")
 
 
 def cmd_download(args):
@@ -93,6 +99,22 @@ def cmd_download(args):
     elif args.quarter:
         year, quarter = parse_quarter_str(args.quarter)
         download_quarter(year, quarter)
+        # After download, load parquet and run SCD2
+        from db.scd2 import run_scd2_merge
+        import duckdb
+        from config import DB_PATH, PARQUET_STAGING_DIR
+        import os
+        parquet_files = [f for f in os.listdir(PARQUET_STAGING_DIR) if f.endswith('.parquet')]
+        if parquet_files:
+            con = duckdb.connect(DB_PATH)
+            for pf in parquet_files:
+                parquet_path = os.path.join(PARQUET_STAGING_DIR, pf)
+                con.execute(f"INSERT INTO holdings_raw SELECT * FROM read_parquet('{parquet_path}')")
+            con.close()
+        run_scd2_merge()
+        con = duckdb.connect(DB_PATH)
+        con.execute(open("db/views.sql").read())
+        con.close()
     elif args.year and args.q:
         download_quarter(args.year, args.q)
     else:
@@ -101,8 +123,8 @@ def cmd_download(args):
 
 
 def cmd_momentum(args):
-    year, quarter = parse_quarter_str(args.quarter)
-    df = momentum_report(year, quarter, min_holders=args.min_holders, limit=args.limit)
+    quarter = args.quarter.strip().upper()
+    df = get_momentum(quarter, min_holders=args.min_holders, limit=args.limit)
     print(f"\nMomentum Report: {args.quarter}")
     print(f"Stocks with biggest increase in unique institutional holders\n")
     print_df(df)
@@ -110,72 +132,62 @@ def cmd_momentum(args):
 
 def cmd_momentum_pct(args):
     year, quarter = parse_quarter_str(args.quarter)
-    from db.queries import get_momentum_pct
-    rows = get_momentum_pct(year, quarter, min_holders=args.min_holders, limit=args.limit)
-    df = pd.DataFrame(rows) if rows else pd.DataFrame()
+    from db.queries import get_momentum
+    q_str = quarter_str(year, quarter)
+    df = get_momentum(q_str, min_holders=args.min_holders, limit=args.limit)
     print(f"\nMomentum Report (% Change): {args.quarter}\n")
     print_df(df)
 
 
 def cmd_history(args):
-    df = holder_timeseries(args.ticker, periods=args.periods)
+    df = get_history(args.ticker, periods=args.periods)
     print(f"\nHolder History: {args.ticker.upper()}")
     print(f"Unique institutional holders over time\n")
     print_df(df)
 
 
 def cmd_top_accumulated(args):
-    year, quarter = parse_quarter_str(args.quarter)
+    quarter = args.quarter.strip().upper()
     from db.queries import get_top_accumulated
-    rows = get_top_accumulated(year, quarter, limit=args.limit)
-    df = pd.DataFrame(rows) if rows else pd.DataFrame()
+    df = get_top_accumulated(quarter)
     print(f"\nTop Accumulated Stocks: {args.quarter}\n")
     print_df(df)
 
 
 def cmd_new_positions(args):
-    year, quarter = parse_quarter_str(args.quarter)
+    quarter = args.quarter.strip().upper()
     from db.queries import get_new_positions
-    rows = get_new_positions(year, quarter, limit=args.limit)
-    df = pd.DataFrame(rows) if rows else pd.DataFrame()
+    df = get_new_positions(quarter)
     print(f"\nNew Position Entries: {args.quarter}")
     print(f"Stocks appearing in the most new portfolios\n")
     print_df(df)
 
 
 def cmd_screen(args):
-    year, quarter = parse_quarter_str(args.quarter)
-    df = screen_momentum(
-        year, quarter,
-        min_holders=args.min_holders,
-        min_holder_change=args.min_change,
-        max_concentration=args.max_hhi,
-    )
+    quarter = args.quarter.strip().upper()
+    df = get_screened(quarter)
     print(f"\nMomentum Screen: {args.quarter}")
-    print(f"Filters: min {args.min_holders} holders, min {args.min_change} new, "
-          f"max HHI {args.max_hhi}\n")
+    print(f"Filters: min holders, min change, max HHI\n")
     print_df(df)
 
 
 def cmd_manager(args):
-    rows = get_manager_holdings(args.cik)
-    df = pd.DataFrame(rows) if rows else pd.DataFrame()
+    df = get_manager_holdings(args.cik)
     print(f"\nHoldings for CIK {args.cik}\n")
     print_df(df)
 
 
 def cmd_stats(args):
-    stats = get_db_stats()
+    df = get_stats()
     print("\nDatabase Statistics")
     print("=" * 40)
-    for key, val in stats.items():
-        print(f"  {key:20s}: {val:>10}" if isinstance(val, int) else f"  {key:20s}: {val}")
+    print_df(df)
 
 
 def cmd_query(args):
-    rows = execute_query(args.sql)
-    df = pd.DataFrame(rows) if rows else pd.DataFrame()
-    print_df(df)
+    from db.connection import run_query
+    sql = " ".join(args.sql) if isinstance(args.sql, list) else args.sql
+    print(run_query(sql).to_string())
 
 
 def cmd_update_securities(args):
@@ -245,7 +257,7 @@ def main():
 
     # query
     q = sub.add_parser("query", help="Run a raw SQL query")
-    q.add_argument("sql", help="SQL query string")
+    q.add_argument("sql", nargs="+", help="SQL query string")
 
     # update-securities
     sub.add_parser("update-securities", help="Update CUSIP->ticker mappings")
