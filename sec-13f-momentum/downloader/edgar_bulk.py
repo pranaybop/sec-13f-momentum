@@ -110,8 +110,19 @@ def _download_quarter_index(year: int, quarter: int) -> list[dict]:
     """
     url = INDEX_URL.format(year=year, quarter=quarter)
     session = _make_session()
-    resp = session.get(url, timeout=60)
-    resp.raise_for_status()
+    resp = None
+    for attempt in range(8):
+        resp = session.get(url, timeout=60)
+        if resp.status_code == 429:
+            wait = 30 * (attempt + 1)
+            print(f"Rate limited on index download, retrying in {wait}s...", flush=True)
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        break
+    else:
+        # All attempts were rate-limited
+        raise RuntimeError(f"SEC rate limit: failed to download index after 8 attempts for {year}Q{quarter}")
 
     # The file is gzip-compressed fixed-width text
     with gzip.open(io.BytesIO(resp.content)) as f:
