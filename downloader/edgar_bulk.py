@@ -3,16 +3,14 @@
 Strategy
 --------
 1. Download the quarterly company.gz index (1 HTTP request, ~4 MB compressed).
-   This file lists every filing for the quarter with CIK + accession number.
-2. For each 13F-HR filing, derive the two XML URLs directly:
-     primary_doc.xml  -> periodOfReport (report date)
-     infotable.xml    -> all holdings rows
-3. Fetch and parse XML in parallel — no edgartools overhead, no filing-directory
-   browsing, just two GET requests per filing.
-4. Write to DuckDB through the same connection/lock pattern as edgar_parallel.py.
+2. Derive report_date from the filing quarter — no primary_doc.xml needed.
+   13F forms filed in EDGAR quarter N always cover the last day of quarter N-1:
+     Q1 filings → Dec 31 (prev year), Q2 → Mar 31, Q3 → Jun 30, Q4 → Sep 30
+3. For each filing fetch only infotable.xml — 1 request per filing.
+4. Parse XML and batch-write to DuckDB under a single lock acquisition.
 
-Typical speed: 10-15 min/quarter vs 60-90 min for the edgartools approach,
-because we skip edgartools' per-filing HTTP round-trips to resolve XML URLs.
+Throughput: 9 req/s (SEC limit) ÷ 1 req/filing = ~9 filings/s theoretical,
+~5-6 filings/s observed → ~25 min/quarter for ~7,700 filings.
 """
 
 import gzip
@@ -22,7 +20,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date
 from typing import Optional
 
 import requests
@@ -49,9 +47,8 @@ EDGAR_BASE = "https://www.sec.gov"
 INDEX_URL = EDGAR_BASE + "/Archives/edgar/full-index/{year}/QTR{quarter}/company.gz"
 ARCHIVES_BASE = EDGAR_BASE + "/Archives/edgar/data"
 
-# Each filing needs 2 requests (primary_doc + infotable); use half the budget
-# so combined throughput still stays under 9 req/s.
-MAX_WORKERS = min(8, SEC_REQUESTS_PER_SECOND // 2)
+# One request per filing now (infotable only) — use full worker budget.
+MAX_WORKERS = 8
 
 # XML namespaces in 13F info tables
 _NS_INFO = "http://www.sec.gov/edgar/document/thirteenf/informationtable"
@@ -165,31 +162,25 @@ def _xml_url(cik: str, accession_no: str, filename: str) -> str:
     return f"{ARCHIVES_BASE}/{cik}/{acc_clean}/{filename}"
 
 
-def _get_report_date(session: requests.Session, cik: str, accession_no: str,
-                     rate_limiter: _TokenBucket) -> Optional[str]:
-    """Fetch primary_doc.xml and return the periodOfReport date string."""
-    rate_limiter.acquire()
-    url = _xml_url(cik, accession_no, "primary_doc.xml")
-    try:
-        resp = session.get(url, timeout=30)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        root = ET.fromstring(resp.content)
-        # primary_doc uses a different namespace from infotable
-        # Search all elements for periodOfReport regardless of namespace
-        for el in root.iter():
-            local = el.tag.split("}")[-1] if "}" in el.tag else el.tag
-            if local in ("periodOfReport", "reportCalendarOrQuarter") and el.text:
-                raw = el.text.strip()
-                for fmt in ("%m-%d-%Y", "%Y-%m-%d"):
-                    try:
-                        return datetime.strptime(raw, fmt).strftime("%Y-%m-%d")
-                    except ValueError:
-                        continue
-    except Exception:
-        pass
-    return None
+def _report_date_for_filing_quarter(quarter_str: str) -> str:
+    """Derive report date from filing quarter — no HTTP request needed.
+
+    13F forms are due 45 days after quarter-end, so EDGAR's filing quarter
+    is always one ahead of the report period:
+      Q1 filed (Jan-Mar) → covers Dec 31 of previous year
+      Q2 filed (Apr-Jun) → covers Mar 31
+      Q3 filed (Jul-Sep) → covers Jun 30
+      Q4 filed (Oct-Dec) → covers Sep 30
+    """
+    q = int(quarter_str[0])
+    yr = int("20" + quarter_str[2:])
+    report_quarter_end = {
+        1: (yr - 1, 12, 31),
+        2: (yr,     3,  31),
+        3: (yr,     6,  30),
+        4: (yr,     9,  30),
+    }[q]
+    return "{:04d}-{:02d}-{:02d}".format(*report_quarter_end)
 
 
 def _parse_infotable(xml_bytes: bytes) -> list[dict]:
@@ -308,60 +299,66 @@ def _build_existing_set(year: int, quarter: int) -> set:
 
 def _process_one(filing: dict, existing: set, rate_limiter: _TokenBucket,
                  session: requests.Session, quarter_str: str) -> dict:
+    """Download one filing's infotable.xml and return parsed result.
+
+    Does NOT touch the DB — returns data so the caller can batch-write.
+    """
     cik = filing["cik"]
     acc = filing["accession_no"]
     company = filing["company_name"]
 
     if acc in existing:
-        return {"status": "skipped", "company": company, "holdings": 0}
+        return {"status": "skipped", "company": company, "holdings": [], "cik": cik}
 
     try:
-        report_date = _get_report_date(session, cik, acc, rate_limiter)
-
-        # Fall back to quarter-end if primary_doc missing
-        if not report_date:
-            q_num = int(quarter_str[0])
-            yr = int("20" + quarter_str[2:])
-            month_end = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}[q_num]
-            report_date = f"{yr}-{month_end}"
-
+        report_date = _report_date_for_filing_quarter(quarter_str)
         holdings = _get_holdings(session, cik, acc, rate_limiter)
         if holdings is None:
-            return {"status": "error", "company": company, "error": "infotable.xml not found", "holdings": 0}
+            return {"status": "error", "company": company,
+                    "error": "infotable.xml not found", "holdings": [], "cik": cik}
 
-        # Attach quarter, report_date, cik to each holding explicitly
-        # so bulk_insert_holdings doesn't try to re-derive the quarter
         for h in holdings:
             h["report_date"] = report_date
             h["cik"] = cik
-            h["quarter"] = quarter_str  # filing quarter, e.g. "3Q24"
+            h["quarter"] = quarter_str
 
-        filing_record = {
-            "accession_number": acc,
+        return {
+            "status": "ok",
+            "company": company,
             "cik": cik,
-            "quarter": quarter_str,   # '3Q24' style — insert_filing handles conversion
+            "acc": acc,
             "report_date": report_date,
-            "filing_date": filing["filed_date"],
-            "form_type": "13F-HR",
+            "filed_date": filing["filed_date"],
+            "holdings": holdings,
         }
-
-        with _db_lock:
-            upsert_manager(cik=cik, name=company, filing_date=filing["filed_date"])
-            returned_cik = insert_filing(filing_record)
-            if not returned_cik:
-                return {"status": "skipped", "company": company, "holdings": 0}
-            if holdings:
-                bulk_insert_holdings(holdings, cik)
-            # Build a minimal ticker mapping from company name + cusip
-            for h in holdings:
-                if h.get("cusip"):
-                    upsert_security(h["cusip"], None, h.get("name_of_issuer"))
-
-        return {"status": "ok", "company": company, "holdings": len(holdings)}
 
     except Exception as e:
         return {"status": "error", "company": company,
-                "error": f"{type(e).__name__}: {e}", "holdings": 0}
+                "error": f"{type(e).__name__}: {e}", "holdings": [], "cik": cik}
+
+
+def _write_batch(batch: list[dict], quarter_str: str):
+    """Write a batch of successful filing results to DuckDB under one lock."""
+    with _db_lock:
+        for result in batch:
+            if result["status"] != "ok":
+                continue
+            cik = result["cik"]
+            upsert_manager(cik=cik, name=result["company"],
+                           filing_date=result["filed_date"])
+            insert_filing({
+                "accession_number": result["acc"],
+                "cik": cik,
+                "quarter": quarter_str,
+                "report_date": result["report_date"],
+                "filing_date": result["filed_date"],
+                "form_type": "13F-HR",
+            })
+            if result["holdings"]:
+                bulk_insert_holdings(result["holdings"], cik)
+            for h in result["holdings"]:
+                if h.get("cusip"):
+                    upsert_security(h["cusip"], None, h.get("name_of_issuer"))
 
 
 # ---------------------------------------------------------------------------
@@ -404,46 +401,57 @@ def download_quarter_bulk(year: int, quarter: int,
             thread_local.session = _make_session()
         return thread_local.session
 
+    # Collect results in batches; write every BATCH_SIZE filings to reduce
+    # lock contention and let workers stay busy downloading.
+    BATCH_SIZE = 20
+    pending = []
+
     def task(filing):
-        result = _process_one(
-            filing, existing, rate_limiter, get_session(), quarter_str
-        )
-        with lock:
-            completed[0] += 1
-            n = completed[0]
-            if result["status"] == "ok":
-                stats["filings"] += 1
-                stats["holdings"] += result["holdings"]
-            elif result["status"] == "skipped":
-                stats["skipped"] += 1
-            else:
-                stats["errors"] += 1
-                if stats["errors"] <= 5:
-                    print(f"  [ERROR] {result['company']}: {result.get('error')}", flush=True)
-
-            if n % 10 == 0 or n == total:
-                elapsed = time.monotonic() - start_time
-                rate = n / elapsed if elapsed > 0 else 0
-                remaining = (total - n) / rate if rate > 0 else 0
-                eta_min, eta_sec = divmod(int(remaining), 60)
-                status_tag = (
-                    "skip" if result["status"] == "skipped"
-                    else ("ERR " if result["status"] == "error" else "ok  ")
-                )
-                print(
-                    f"  [{n:>4}/{total}] {status_tag} | "
-                    f"{rate:4.1f}/s | "
-                    f"ETA {eta_min}m{eta_sec:02d}s | "
-                    f"{result['company'][:45]}",
-                    flush=True,
-                )
-
-            if progress_callback and (n % 100 == 0 or n == total):
-                skipped = result["status"] == "skipped"
-                progress_callback(n, total, result["company"], skipped=skipped)
+        return _process_one(filing, existing, rate_limiter, get_session(), quarter_str)
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        list(executor.map(task, filings))
+        for result in executor.map(task, filings):
+            with lock:
+                completed[0] += 1
+                n = completed[0]
+
+                if result["status"] == "ok":
+                    stats["filings"] += 1
+                    stats["holdings"] += len(result["holdings"])
+                    pending.append(result)
+                elif result["status"] == "skipped":
+                    stats["skipped"] += 1
+                else:
+                    stats["errors"] += 1
+                    if stats["errors"] <= 5:
+                        print(f"  [ERROR] {result['company']}: {result.get('error')}", flush=True)
+
+                # Flush batch to DB
+                if len(pending) >= BATCH_SIZE or n == total:
+                    if pending:
+                        _write_batch(pending, quarter_str)
+                        pending.clear()
+
+                if n % 10 == 0 or n == total:
+                    elapsed = time.monotonic() - start_time
+                    rate = n / elapsed if elapsed > 0 else 0
+                    remaining = (total - n) / rate if rate > 0 else 0
+                    eta_min, eta_sec = divmod(int(remaining), 60)
+                    status_tag = (
+                        "skip" if result["status"] == "skipped"
+                        else ("ERR " if result["status"] == "error" else "ok  ")
+                    )
+                    print(
+                        f"  [{n:>4}/{total}] {status_tag} | "
+                        f"{rate:4.1f}/s | "
+                        f"ETA {eta_min}m{eta_sec:02d}s | "
+                        f"{result['company'][:45]}",
+                        flush=True,
+                    )
+
+                if progress_callback and (n % 100 == 0 or n == total):
+                    skipped = result["status"] == "skipped"
+                    progress_callback(n, total, result["company"], skipped=skipped)
 
     print(
         f"\n{quarter}Q{year} complete: {stats['filings']} new filings | "

@@ -158,7 +158,14 @@ def cmd_download(args):
     open_persistent_conn()
     try:
         if args.all:
-            download_all()
+            kwargs = {}
+            if args.start:
+                sy, sq = parse_quarter_str(args.start)
+                kwargs["start_year"], kwargs["start_quarter"] = sy, sq
+            if args.end:
+                ey, eq = parse_quarter_str(args.end)
+                kwargs["end_year"], kwargs["end_quarter"] = ey, eq
+            download_all(**kwargs)
             _load_parquet_and_refresh()
         elif args.recent:
             download_recent(args.recent)
@@ -269,6 +276,8 @@ def main():
     dl.add_argument("--q", type=int, dest="q", help="Quarter number 1-4 (used with --year)")
     dl.add_argument("--recent", "-r", type=int, help="Download last N quarters")
     dl.add_argument("--all", "-a", action="store_true", help="Download all historical data")
+    dl.add_argument("--start", help="Start quarter for --all range (e.g. 1Q14)")
+    dl.add_argument("--end", help="End quarter for --all range (e.g. 4Q24)")
     dl.add_argument("--limit", "-l", type=int, help="Max filings to download (for testing)")
 
     # momentum
