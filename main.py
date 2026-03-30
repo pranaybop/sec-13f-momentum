@@ -25,7 +25,11 @@ import argparse
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
 
 from db.queries import get_stats, get_momentum, get_history, get_screened, get_manager_holdings
-from downloader.edgar import download_quarter, download_all, download_recent
+from downloader.edgar_bulk import (
+    download_quarter_bulk as download_quarter,
+    download_all_bulk as download_all,
+    download_recent_bulk as download_recent,
+)
 from analysis.momentum import momentum_report, holder_timeseries, screen_momentum
 from parser.cusip_mapper import update_securities_from_holdings
 import pandas as pd
@@ -161,10 +165,11 @@ def cmd_download(args):
             _load_parquet_and_refresh()
         elif args.quarter:
             year, q = parse_quarter_str(args.quarter)
-            download_quarter(year, q, progress_callback=_progress)
+            download_quarter(year, q, progress_callback=_progress, limit=args.limit)
             _load_parquet_and_refresh(quarter_str=args.quarter.strip().upper())
         elif args.year and args.q:
             download_quarter(args.year, args.q, progress_callback=_progress)
+
             _load_parquet_and_refresh(quarter_str=f"{args.q}Q{str(args.year)[-2:]}")
         else:
             print("Specify --quarter 4Q25, --recent N, or --all")
@@ -264,6 +269,7 @@ def main():
     dl.add_argument("--q", type=int, dest="q", help="Quarter number 1-4 (used with --year)")
     dl.add_argument("--recent", "-r", type=int, help="Download last N quarters")
     dl.add_argument("--all", "-a", action="store_true", help="Download all historical data")
+    dl.add_argument("--limit", "-l", type=int, help="Max filings to download (for testing)")
 
     # momentum
     m = sub.add_parser("momentum", help="Show momentum rankings")
