@@ -1,3 +1,4 @@
+from typing import Optional
 """Fallback 13F XML parser for when edgartools fails or for raw XML files."""
 
 import xml.etree.ElementTree as ET
@@ -122,17 +123,17 @@ def _infer_quarter_from_path(xml_path: str) -> str:
     )
 
 
-def _text(parent, tag: str) -> str | None:
+def _text(parent, tag: str) -> Optional[str]:
     el = parent.find(tag, NS)
     return el.text.strip() if el is not None and el.text else None
 
 
-def _int(parent, tag: str) -> int | None:
+def _int(parent, tag: str) -> Optional[int]:
     val = _text(parent, tag)
     return int(val) if val else None
 
 
-def _shares(parent) -> int | None:
+def _shares(parent) -> Optional[int]:
     amt = parent.find("13f:shrsOrPrnAmt", NS)
     if amt is not None:
         val = amt.find("13f:sshPrnamt", NS)
@@ -140,7 +141,7 @@ def _shares(parent) -> int | None:
     return None
 
 
-def _shares_type(parent) -> str | None:
+def _shares_type(parent) -> Optional[str]:
     amt = parent.find("13f:shrsOrPrnAmt", NS)
     if amt is not None:
         val = amt.find("13f:sshPrnamtType", NS)
@@ -149,19 +150,19 @@ def _shares_type(parent) -> str | None:
 
 
 # No-namespace variants for fallback parsing
-def _text_no_ns(parent, local_name: str) -> str | None:
+def _text_no_ns(parent, local_name: str) -> Optional[str]:
     for el in parent:
         if el.tag.endswith(local_name):
             return el.text.strip() if el.text else None
     return None
 
 
-def _int_no_ns(parent, local_name: str) -> int | None:
+def _int_no_ns(parent, local_name: str) -> Optional[int]:
     val = _text_no_ns(parent, local_name)
     return int(val) if val else None
 
 
-def _shares_no_ns(parent) -> int | None:
+def _shares_no_ns(parent) -> Optional[int]:
     for el in parent:
         if el.tag.endswith("shrsOrPrnAmt"):
             for child in el:
@@ -170,7 +171,7 @@ def _shares_no_ns(parent) -> int | None:
     return None
 
 
-def _shares_type_no_ns(parent) -> str | None:
+def _shares_type_no_ns(parent) -> Optional[str]:
     for el in parent:
         if el.tag.endswith("shrsOrPrnAmt"):
             for child in el:

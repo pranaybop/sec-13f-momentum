@@ -1,3 +1,4 @@
+from typing import Optional
 """CUSIP to ticker mapping utilities.
 
 Builds and maintains a local mapping table since CUSIP data is licensed.
@@ -85,7 +86,7 @@ def get_unmapped_cusips() -> list[dict]:
     return execute_query(sql)
 
 
-def get_ticker_for_cusip(cusip: str) -> str | None:
+def get_ticker_for_cusip(cusip: str) -> Optional[str]:
     """Look up ticker for a CUSIP from local cache."""
     result = execute_query(
         "SELECT ticker FROM securities WHERE cusip = ?", (cusip,)
@@ -93,7 +94,7 @@ def get_ticker_for_cusip(cusip: str) -> str | None:
     return result[0]["ticker"] if result else None
 
 
-def get_cusip_for_ticker(ticker: str) -> str | None:
+def get_cusip_for_ticker(ticker: str) -> Optional[str]:
     """Look up CUSIP for a ticker from local cache."""
     result = execute_query(
         "SELECT cusip FROM securities WHERE ticker = ?", (ticker.upper(),)

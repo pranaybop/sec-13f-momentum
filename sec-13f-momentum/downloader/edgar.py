@@ -1,3 +1,4 @@
+from typing import Tuple
 """SEC EDGAR 13F filing downloader using edgartools."""
 
 import time
@@ -18,7 +19,7 @@ def init_edgar():
     set_identity(SEC_IDENTITY)
 
 
-def _quarter_from_report_date(report_date) -> tuple[int, int]:
+def _quarter_from_report_date(report_date) -> Tuple[int, int]:
     """Extract (year, quarter) from a report date."""
     if isinstance(report_date, str):
         month = int(report_date.split("-")[1])
@@ -33,7 +34,7 @@ def _quarter_from_report_date(report_date) -> tuple[int, int]:
     return year, quarter
 
 
-def _parse_filing_to_records(filing) -> tuple[dict, list[dict], list[dict]]:
+def _parse_filing_to_records(filing) -> Tuple[dict, list, list]:
     """Parse an edgartools Filing into a filing dict, holdings, and ticker mappings.
 
     Returns (filing_record, holdings_list, ticker_mappings).

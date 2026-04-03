@@ -1,3 +1,4 @@
+from typing import Optional
 """VIC (Value Investors Club) scraper.
 
 Fetches public VIC investment ideas (90-day delayed free tier) via the
@@ -22,7 +23,7 @@ LOADIDEAS_URL  = f"{VIC_BASE_URL}/ideas/loadideas"
 REQUEST_DELAY  = 2  # seconds between pages
 
 
-def _post_page(page: int, session: requests.Session) -> dict | None:
+def _post_page(page: int, session: requests.Session) -> Optional[dict]:
     """POST to the loadideas endpoint and return the parsed JSON."""
     payload = {
         "show":           "all",
@@ -56,7 +57,7 @@ def _post_page(page: int, session: requests.Session) -> dict | None:
         return None
 
 
-def _parse_date(raw: str) -> date | None:
+def _parse_date(raw: str) -> Optional[date]:
     """Parse VIC's add_date string ('YYYY-MM-DD HH:MM:SS') to a date."""
     if not raw:
         return None

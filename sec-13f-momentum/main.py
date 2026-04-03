@@ -20,6 +20,7 @@ Usage:
 
 import sys
 import argparse
+from typing import Tuple
 
 # Add project root to path
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent))
@@ -41,7 +42,7 @@ def _progress(current, total, company, skipped=False):
         print(f"  [{current}/{total}] {status}: {company}", flush=True)
 
 
-def parse_quarter_str(q_str: str) -> tuple[int, int]:
+def parse_quarter_str(q_str: str) -> Tuple[int, int]:
     """Parse quarter string like '4Q25' or '4Q2025' into (year, quarter)."""
     q_str = q_str.strip().upper()
 

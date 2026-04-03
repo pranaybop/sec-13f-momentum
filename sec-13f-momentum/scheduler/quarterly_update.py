@@ -1,3 +1,4 @@
+from typing import Optional, Tuple
 #!/usr/bin/env python3
 """Quarterly update scheduler for SEC 13F data.
 
@@ -24,7 +25,7 @@ from downloader.edgar import download_quarter
 from parser.cusip_mapper import update_securities_from_holdings
 
 
-def get_latest_downloaded_quarter() -> tuple[int, int] | None:
+def get_latest_downloaded_quarter() -> Optional[Tuple[int, int]]:
     """Check database for the most recent quarter we have data for."""
     try:
         with get_connection(readonly=True) as conn:
@@ -36,7 +37,7 @@ def get_latest_downloaded_quarter() -> tuple[int, int] | None:
         return None
 
 
-def get_most_recent_complete_quarter() -> tuple[int, int]:
+def get_most_recent_complete_quarter() -> Tuple[int, int]:
     """Determine the most recent quarter whose filing deadline has passed."""
     today = date.today()
     year = today.year
@@ -57,7 +58,7 @@ def get_most_recent_complete_quarter() -> tuple[int, int]:
         return year - 1, 3
 
 
-def next_quarter(year: int, quarter: int) -> tuple[int, int]:
+def next_quarter(year: int, quarter: int) -> Tuple[int, int]:
     """Return the next quarter after (year, quarter)."""
     if quarter == 4:
         return year + 1, 1
