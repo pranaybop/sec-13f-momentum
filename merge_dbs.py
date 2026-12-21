@@ -92,6 +92,15 @@ def merge(source_paths: list[str]):
 
         primary.execute(f"DETACH {alias}")
 
+    primary.close()
+
+    from db.scd2 import run_scd2_merge
+    from db.connection import refresh_views
+    print("\nRebuilding SCD2 tables and views from merged raw holdings...")
+    run_scd2_merge()
+    refresh_views()
+
+    primary = duckdb.connect(DB_PATH)
     print("\nMerge complete. Final counts:")
     for tbl in ("filings_index", "holdings_raw", "managers", "securities_dim"):
         n = primary.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]

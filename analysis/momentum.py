@@ -46,33 +46,28 @@ def momentum_report(year: int, quarter: int, min_holders: int = 5,
 def holder_timeseries(ticker: str, periods: int = 8) -> pd.DataFrame:
     """Get holder count timeseries for a stock."""
     df = get_stock_history(ticker, periods)
-    if df.empty:
-        return df
-    # quarter column is already in '4Q25' format
-    return df[["quarter", "holder_count", "holder_change", "holder_change_pct"]]
+    if not df:
+        return pd.DataFrame()
+    frame = pd.DataFrame(df)
+    cols = [c for c in ["quarter", "holder_count", "holder_change", "holder_change_pct"] if c in frame.columns]
+    return frame[cols]
 
 
 def screen_momentum(year: int, quarter: int,
                     min_holders: int = 10,
                     min_holder_change: int = 3,
                     max_concentration: float = 0.15) -> pd.DataFrame:
-    """Screen for stocks with strong institutional momentum.
-
-    Note: screened_momentum view already applies default thresholds (10 holders,
-    3 change, 0.15 HHI). This function passes the quarter filter and returns
-    the result; custom thresholds beyond the view defaults require a raw query.
-    """
+    """Screen for stocks with strong institutional momentum."""
     q_str = _to_quarter_str(year, quarter)
-    df = get_screened(q_str)
+    df = get_screened(
+        q_str,
+        min_holders=min_holders,
+        min_change=min_holder_change,
+        max_hhi=max_concentration,
+        limit=1000,
+    )
     if df.empty:
         return df
-
-    # Apply any tighter thresholds the caller requested
-    df = df[
-        (df["holder_count"] >= min_holders) &
-        (df["holder_change"] >= min_holder_change) &
-        (df["hhi"] < max_concentration)
-    ]
 
     return df.rename(columns={
         "ticker":            "Ticker",

@@ -7,7 +7,7 @@ A Python tool that downloads and analyzes SEC Form 13F filings to identify stock
 ## How It Works
 
 1. Downloads quarterly 13F filings from the SEC EDGAR database
-2. Parses holdings data (CUSIP, shares, values) into a local SQLite database
+2. Parses holdings data (CUSIP, shares, values) into a local DuckDB database
 3. Builds a CUSIP-to-ticker mapping table
 4. Calculates quarter-over-quarter changes in institutional holder counts
 5. Screens stocks using concentration metrics (Herfindahl index) to filter out IPOs and other noise
@@ -53,10 +53,12 @@ python3 main.py init
 
 **Download filings:**
 ```bash
-python3 main.py download --quarter 4Q25    # specific quarter
-python3 main.py download --recent 4        # last 4 quarters
+python3 main.py download --quarter 4Q25    # report quarter (holdings as of quarter-end)
+python3 main.py download --recent 4        # last 4 complete report quarters
 python3 main.py download --all             # all history (2014–present)
 ```
+
+`--quarter 4Q25` means the Q4 2025 report period (December 31, 2025 holdings). Those 13F forms are filed in the following EDGAR quarter.
 
 **Analyze momentum:**
 ```bash
@@ -68,6 +70,7 @@ python3 main.py momentum-pct 4Q25
 
 # Holder count timeseries for a specific stock
 python3 main.py history NVDA --periods 8
+python3 main.py history 037833100 --periods 8   # CUSIP also works if ticker mapping is empty
 
 # Quality-screened momentum candidates
 python3 main.py screen 4Q25 --min-holders 10 --min-change 3 --max-hhi 0.15
@@ -106,17 +109,30 @@ A cron-ready scheduler is included. It determines the latest complete quarter (a
 0 0 15 2,5,8,11 * cd ~/path/to/sec-13f-momentum && python3 scheduler/quarterly_update.py
 ```
 
+**Dashboard:**
+```bash
+pip install -r requirements.txt
+streamlit run dashboard.py
+```
+
+Airflow is optional. Install `requirements-airflow.txt` only if you run `dags/sec_13f_pipeline.py`.
+
 ## Project Structure
 
 ```
 ├── main.py                  # CLI entry point (12 commands)
+├── dashboard.py             # Streamlit dashboard
 ├── config.py                # SEC identity, paths, constants
+├── quarters.py              # Report/filing quarter helpers
 ├── requirements.txt
 ├── db/
-│   ├── schema.sql           # 5 tables, 9 indexes, 3 views
-│   ├── connection.py        # SQLite connection and bulk operations
+│   ├── schema.sql           # DuckDB tables and compatibility views
+│   ├── views.sql            # Holder-count and momentum views
+│   ├── connection.py        # DuckDB connection and bulk operations
+│   ├── scd2.py              # Slowly changing dimension merges
 │   └── queries.py           # Parameterized analytical queries
 ├── downloader/
+│   ├── edgar_bulk.py        # Fast 13F downloader from EDGAR indexes
 │   ├── edgar.py             # 13F downloader via edgartools
 │   └── vic.py               # Value Investors Club scraper
 ├── parser/
@@ -125,16 +141,20 @@ A cron-ready scheduler is included. It determines the latest complete quarter (a
 ├── analysis/
 │   ├── momentum.py          # Reports, screening, timeseries
 │   └── cross_reference.py   # VIC × 13F overlap analysis
+├── dags/
+│   └── sec_13f_pipeline.py  # Optional Airflow DAG
 └── scheduler/
     └── quarterly_update.py  # Quarterly refresh script
 ```
 
 ## Data Notes
 
-- Data is stored locally in `data/sec_13f.db` (SQLite, excluded from git)
+- Data is stored locally in `data/sec_13f.duckdb` (DuckDB, excluded from git)
+- Quarter labels refer to the 13F report period, not the EDGAR filing quarter
 - SEC rate limit is respected (9 req/sec, below the 10 req/sec cap)
 - Amended filings (13F-HR/A) are currently excluded
 - CUSIP-to-ticker mapping is built incrementally; proprietary CUSIP data is not required
+- Bulk downloads store issuer name and CUSIP; ticker is filled when a mapping is available. Use a CUSIP or issuer name with `history` if tickers are blank
 
 ## License
 

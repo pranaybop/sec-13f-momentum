@@ -7,7 +7,6 @@ We build our mapping from:
 3. Accumulated from parsed filings over time
 """
 
-import json
 import requests
 
 from config import SEC_IDENTITY
@@ -39,21 +38,22 @@ def load_sec_company_tickers() -> dict:
 
 
 def update_securities_from_holdings():
-    """Scan holdings table for CUSIP/issuer pairs and populate securities table.
+    """Scan holdings for CUSIP/issuer pairs and populate securities_dim.
 
     Uses the most common issuer name per CUSIP as the company name.
     """
     sql = """
         SELECT
             h.cusip,
-            h.name_of_issuer,
+            h.company_name,
             COUNT(*) as cnt
-        FROM holdings h
-        LEFT JOIN securities s ON h.cusip = s.cusip
+        FROM holdings_raw h
+        LEFT JOIN securities_dim s
+          ON h.cusip = s.cusip AND s.is_current = TRUE
         WHERE s.cusip IS NULL
           AND h.cusip IS NOT NULL
           AND h.cusip != ''
-        GROUP BY h.cusip, h.name_of_issuer
+        GROUP BY h.cusip, h.company_name
         ORDER BY h.cusip, cnt DESC
     """
     rows = execute_query(sql)
@@ -65,7 +65,7 @@ def update_securities_from_holdings():
         if cusip in seen_cusips:
             continue
         seen_cusips.add(cusip)
-        upsert_security(cusip, company_name=row["name_of_issuer"])
+        upsert_security(cusip, company_name=row["company_name"])
         inserted += 1
 
     print(f"Updated {inserted} new securities from holdings data")
@@ -75,11 +75,12 @@ def update_securities_from_holdings():
 def get_unmapped_cusips() -> list[dict]:
     """Find CUSIPs that don't have a ticker mapping yet."""
     sql = """
-        SELECT s.cusip, s.company_name, COUNT(h.id) as holding_count
-        FROM securities s
-        JOIN holdings h ON s.cusip = h.cusip
-        WHERE s.ticker IS NULL
-        GROUP BY s.cusip
+        SELECT s.cusip, s.company_name, COUNT(*) as holding_count
+        FROM securities_dim s
+        JOIN holdings_dim h ON s.cusip = h.cusip AND h.is_current = TRUE
+        WHERE s.is_current = TRUE
+          AND (s.ticker IS NULL OR s.ticker = '')
+        GROUP BY s.cusip, s.company_name
         ORDER BY holding_count DESC
     """
     return execute_query(sql)
@@ -88,7 +89,8 @@ def get_unmapped_cusips() -> list[dict]:
 def get_ticker_for_cusip(cusip: str) -> str | None:
     """Look up ticker for a CUSIP from local cache."""
     result = execute_query(
-        "SELECT ticker FROM securities WHERE cusip = ?", (cusip,)
+        "SELECT ticker FROM securities_dim WHERE cusip = ? AND is_current = TRUE",
+        (cusip,),
     )
     return result[0]["ticker"] if result else None
 
@@ -96,6 +98,7 @@ def get_ticker_for_cusip(cusip: str) -> str | None:
 def get_cusip_for_ticker(ticker: str) -> str | None:
     """Look up CUSIP for a ticker from local cache."""
     result = execute_query(
-        "SELECT cusip FROM securities WHERE ticker = ?", (ticker.upper(),)
+        "SELECT cusip FROM securities_dim WHERE ticker = ? AND is_current = TRUE",
+        (ticker.upper(),),
     )
     return result[0]["cusip"] if result else None

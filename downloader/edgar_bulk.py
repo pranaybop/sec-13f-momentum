@@ -15,12 +15,12 @@ Throughput: 9 req/s (SEC limit) ÷ 1 req/filing = ~9 filings/s theoretical,
 
 import gzip
 import io
+import random
 import re
 import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
 from typing import Optional
 
 import requests
@@ -37,6 +37,12 @@ from db.connection import (
     insert_filing,
     upsert_manager,
     upsert_security,
+)
+from quarters import (
+    filing_period_for_report,
+    latest_complete_report_quarter,
+    quarter_end_date,
+    quarter_str as format_quarter,
 )
 
 # ---------------------------------------------------------------------------
@@ -110,12 +116,29 @@ def _download_quarter_index(year: int, quarter: int) -> list[dict]:
     """
     url = INDEX_URL.format(year=year, quarter=quarter)
     session = _make_session()
-    resp = session.get(url, timeout=60)
-    resp.raise_for_status()
+    resp = None
+    for attempt in range(10):
+        resp = session.get(url, timeout=60)
+        if resp.status_code == 429:
+            wait = 30 * (attempt + 1) + random.uniform(0, 30)
+            print(f"Rate limited on index download, retrying in {wait:.0f}s...", flush=True)
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        break
+    else:
+        raise RuntimeError(
+            f"SEC rate limit: failed to download index after 10 attempts for {year}Q{quarter}"
+        )
 
-    # The file is gzip-compressed fixed-width text
-    with gzip.open(io.BytesIO(resp.content)) as f:
-        lines = f.read().decode("utf-8", errors="replace").splitlines()
+    # The file is gzip-compressed fixed-width text. Fall back to raw bytes if
+    # a proxy already decompressed the payload.
+    payload = resp.content
+    try:
+        with gzip.open(io.BytesIO(payload)) as f:
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = payload.decode("utf-8", errors="replace").splitlines()
 
     filings = []
     for line in lines:
@@ -162,25 +185,11 @@ def _xml_url(cik: str, accession_no: str, filename: str) -> str:
     return f"{ARCHIVES_BASE}/{cik}/{acc_clean}/{filename}"
 
 
-def _report_date_for_filing_quarter(quarter_str: str) -> str:
-    """Derive report date from filing quarter — no HTTP request needed.
-
-    13F forms are due 45 days after quarter-end, so EDGAR's filing quarter
-    is always one ahead of the report period:
-      Q1 filed (Jan-Mar) → covers Dec 31 of previous year
-      Q2 filed (Apr-Jun) → covers Mar 31
-      Q3 filed (Jul-Sep) → covers Jun 30
-      Q4 filed (Oct-Dec) → covers Sep 30
-    """
-    q = int(quarter_str[0])
-    yr = int("20" + quarter_str[2:])
-    report_quarter_end = {
-        1: (yr - 1, 12, 31),
-        2: (yr,     3,  31),
-        3: (yr,     6,  30),
-        4: (yr,     9,  30),
-    }[q]
-    return "{:04d}-{:02d}-{:02d}".format(*report_quarter_end)
+def _report_date_for_report_quarter(quarter_label: str) -> str:
+    """Return the quarter-end date for a canonical report-quarter label."""
+    q = int(quarter_label[0])
+    yr = 2000 + int(quarter_label[2:])
+    return quarter_end_date(yr, q)
 
 
 def _parse_infotable(xml_bytes: bytes) -> list[dict]:
@@ -233,15 +242,19 @@ def _parse_infotable(xml_bytes: bytes) -> list[dict]:
 
 
 def _find_infotable_filename(session: requests.Session, cik: str,
-                             accession_no: str) -> Optional[str]:
+                             accession_no: str,
+                             rate_limiter: Optional[_TokenBucket] = None) -> Optional[str]:
     """Parse the filing index HTML to find the infotable XML filename."""
     acc_clean = accession_no.replace("-", "")
     index_url = (
         f"{ARCHIVES_BASE}/{cik}/{acc_clean}/{accession_no}-index.htm"
     )
     try:
-        resp = session.get(index_url, timeout=15)
-        if resp.status_code != 200:
+        if rate_limiter is not None:
+            resp = _get_with_retry(session, index_url, rate_limiter, timeout=15)
+        else:
+            resp = session.get(index_url, timeout=15)
+        if resp is None or resp.status_code != 200:
             return None
         # Find all .xml hrefs, skip primary_doc and xsl-prefixed paths
         matches = re.findall(
@@ -255,23 +268,43 @@ def _find_infotable_filename(session: requests.Session, cik: str,
     return None
 
 
+def _get_with_retry(session: requests.Session, url: str, rate_limiter: _TokenBucket,
+                    timeout: int = 60, attempts: int = 6) -> Optional[requests.Response]:
+    """GET a SEC URL with rate limiting and 429 retries."""
+    resp = None
+    for attempt in range(attempts):
+        rate_limiter.acquire()
+        try:
+            resp = session.get(url, timeout=timeout)
+        except requests.RequestException:
+            time.sleep(1 + attempt)
+            continue
+        if resp.status_code == 429:
+            wait = 5 * (attempt + 1) + random.uniform(0, 5)
+            time.sleep(wait)
+            continue
+        return resp
+    return resp
+
+
 def _get_holdings(session: requests.Session, cik: str, accession_no: str,
                   rate_limiter: _TokenBucket) -> Optional[list[dict]]:
     """Fetch infotable.xml (or equivalent) and return parsed holdings."""
-    rate_limiter.acquire()
     url = _xml_url(cik, accession_no, "infotable.xml")
     try:
-        resp = session.get(url, timeout=60)
+        resp = _get_with_retry(session, url, rate_limiter)
+        if resp is None:
+            return None
         if resp.status_code == 404:
             # Some filers use a custom filename — discover it from the index
-            fname = _find_infotable_filename(session, cik, accession_no)
+            fname = _find_infotable_filename(session, cik, accession_no, rate_limiter)
             if not fname:
                 return None
-            rate_limiter.acquire()
-            resp = session.get(_xml_url(cik, accession_no, fname), timeout=60)
-            if resp.status_code != 200:
+            resp = _get_with_retry(session, _xml_url(cik, accession_no, fname), rate_limiter)
+            if resp is None or resp.status_code != 200:
                 return None
-        resp.raise_for_status()
+        if resp.status_code != 200:
+            return None
         return _parse_infotable(resp.content)
     except Exception:
         return None
@@ -311,7 +344,7 @@ def _process_one(filing: dict, existing: set, rate_limiter: _TokenBucket,
         return {"status": "skipped", "company": company, "holdings": [], "cik": cik}
 
     try:
-        report_date = _report_date_for_filing_quarter(quarter_str)
+        report_date = _report_date_for_report_quarter(quarter_str)
         holdings = _get_holdings(session, cik, acc, rate_limiter)
         if holdings is None:
             return {"status": "error", "company": company,
@@ -356,9 +389,12 @@ def _write_batch(batch: list[dict], quarter_str: str):
             })
             if result["holdings"]:
                 bulk_insert_holdings(result["holdings"], cik)
+            seen_cusips = set()
             for h in result["holdings"]:
-                if h.get("cusip"):
-                    upsert_security(h["cusip"], None, h.get("name_of_issuer"))
+                cusip = h.get("cusip")
+                if cusip and cusip not in seen_cusips:
+                    seen_cusips.add(cusip)
+                    upsert_security(cusip, None, h.get("name_of_issuer"))
 
 
 # ---------------------------------------------------------------------------
@@ -369,15 +405,20 @@ def download_quarter_bulk(year: int, quarter: int,
                           progress_callback=None,
                           max_workers: int = MAX_WORKERS,
                           limit: int = None) -> dict:
-    """Download all 13F-HR filings for a quarter using the bulk index approach.
+    """Download all 13F-HR filings for a report quarter using the bulk index.
 
-    One index request + 2 HTTP requests per filing, fully parallelised.
-    Much faster than the edgartools approach which adds extra round-trips.
+    `year`/`quarter` are the holdings report period (e.g. 3Q25 = Sep 30, 2025).
+    Those filings appear in the following EDGAR index quarter.
     """
-    quarter_str = f"{quarter}Q{str(year)[-2:]}"
-    print(f"Downloading quarterly index for {quarter}Q{year}...", flush=True)
+    quarter_label = format_quarter(year, quarter)
+    filing_year, filing_quarter = filing_period_for_report(year, quarter)
+    print(
+        f"Downloading {quarter_label} report-period filings "
+        f"(EDGAR index {filing_quarter}Q{filing_year})...",
+        flush=True,
+    )
 
-    filings = _download_quarter_index(year, quarter)
+    filings = _download_quarter_index(filing_year, filing_quarter)
     if limit:
         filings = filings[:limit]
     total = len(filings)
@@ -407,7 +448,7 @@ def download_quarter_bulk(year: int, quarter: int,
     pending = []
 
     def task(filing):
-        return _process_one(filing, existing, rate_limiter, get_session(), quarter_str)
+        return _process_one(filing, existing, rate_limiter, get_session(), quarter_label)
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         for result in executor.map(task, filings):
@@ -429,7 +470,7 @@ def download_quarter_bulk(year: int, quarter: int,
                 # Flush batch to DB
                 if len(pending) >= BATCH_SIZE or n == total:
                     if pending:
-                        _write_batch(pending, quarter_str)
+                        _write_batch(pending, quarter_label)
                         pending.clear()
 
                 if n % 10 == 0 or n == total:
@@ -471,12 +512,12 @@ def download_all_bulk(start_year: int = None, start_quarter: int = None,
     if start_quarter is None:
         start_quarter = DATA_START_QUARTER
 
-    today = date.today()
-    if end_year is None:
-        cq = (today.month - 1) // 3 + 1
-        end_year, end_quarter = (today.year - 1, 4) if cq == 1 else (today.year, cq - 1)
-    if end_quarter is None:
-        end_quarter = 4
+    if end_year is None or end_quarter is None:
+        latest_year, latest_quarter = latest_complete_report_quarter()
+        if end_year is None:
+            end_year = latest_year
+        if end_quarter is None:
+            end_quarter = latest_quarter if end_year == latest_year else 4
 
     total_stats = {"filings": 0, "holdings": 0, "errors": 0, "skipped": 0}
     year, quarter = start_year, start_quarter
@@ -502,9 +543,7 @@ def download_all_bulk(start_year: int = None, start_quarter: int = None,
 
 def download_recent_bulk(num_quarters: int = 2) -> dict:
     """Download the most recent N quarters using the bulk approach."""
-    today = date.today()
-    cq = (today.month - 1) // 3 + 1
-    end_year, end_quarter = (today.year - 1, 4) if cq == 1 else (today.year, cq - 1)
+    end_year, end_quarter = latest_complete_report_quarter()
 
     start_quarter = end_quarter - num_quarters + 1
     start_year = end_year

@@ -1,24 +1,25 @@
 CREATE OR REPLACE VIEW holder_counts AS
-WITH base AS (
+WITH per_holder AS (
     SELECT
         cusip,
         quarter,
         cik,
-        shares,
-        SUM(shares) OVER (PARTITION BY cusip, quarter) AS total_shares
+        ANY_VALUE(ticker) AS ticker,
+        SUM(shares)       AS shares,
+        SUM(value)        AS value
     FROM holdings_dim
     WHERE is_current = TRUE
+    GROUP BY cusip, quarter, cik
 ),
 agg AS (
     SELECT
         cusip,
         quarter,
-        ANY_VALUE(ticker)      AS ticker,
-        COUNT(DISTINCT cik)    AS holder_count,
-        SUM(shares)            AS total_shares_sum,
-        SUM(value)             AS total_value
-    FROM holdings_dim
-    WHERE is_current = TRUE
+        ANY_VALUE(ticker) AS ticker,
+        COUNT(*)          AS holder_count,
+        SUM(shares)       AS total_shares,
+        SUM(value)        AS total_value
+    FROM per_holder
     GROUP BY cusip, quarter
 )
 SELECT
@@ -26,19 +27,31 @@ SELECT
     a.ticker,
     a.quarter,
     a.holder_count,
-    a.total_shares_sum AS total_shares,
+    a.total_shares,
     a.total_value,
-    SUM(POWER(b.shares::DOUBLE / NULLIF(a.total_shares_sum, 0), 2)) AS hhi
-FROM base b
-JOIN agg a ON b.cusip = a.cusip AND b.quarter = a.quarter
-GROUP BY a.cusip, a.ticker, a.quarter, a.holder_count, a.total_shares_sum, a.total_value;
+    SUM(POWER(p.shares::DOUBLE / NULLIF(a.total_shares, 0), 2)) AS hhi
+FROM per_holder p
+JOIN agg a ON p.cusip = a.cusip AND p.quarter = a.quarter
+GROUP BY a.cusip, a.ticker, a.quarter, a.holder_count, a.total_shares, a.total_value;
 
 CREATE OR REPLACE VIEW momentum_summary AS
 WITH lagged AS (
     SELECT *,
-        LAG(holder_count) OVER (PARTITION BY cusip ORDER BY quarter) AS prev_holders,
-        LAG(total_shares) OVER (PARTITION BY cusip ORDER BY quarter) AS prev_shares,
-        LAG(total_value)  OVER (PARTITION BY cusip ORDER BY quarter) AS prev_value
+        LAG(holder_count) OVER (
+            PARTITION BY cusip
+            ORDER BY CAST(SUBSTR(quarter, 3, 2) AS INTEGER),
+                     CAST(SUBSTR(quarter, 1, 1) AS INTEGER)
+        ) AS prev_holders,
+        LAG(total_shares) OVER (
+            PARTITION BY cusip
+            ORDER BY CAST(SUBSTR(quarter, 3, 2) AS INTEGER),
+                     CAST(SUBSTR(quarter, 1, 1) AS INTEGER)
+        ) AS prev_shares,
+        LAG(total_value) OVER (
+            PARTITION BY cusip
+            ORDER BY CAST(SUBSTR(quarter, 3, 2) AS INTEGER),
+                     CAST(SUBSTR(quarter, 1, 1) AS INTEGER)
+        ) AS prev_value
     FROM holder_counts
 )
 SELECT
@@ -52,6 +65,8 @@ SELECT
         (holder_count - prev_holders)::DOUBLE / NULLIF(prev_holders, 0) * 100,
         2
     )                                                                  AS holder_change_pct,
+    total_shares,
+    total_value,
     total_shares - COALESCE(prev_shares, 0)                            AS shares_accumulated,
     total_value  - COALESCE(prev_value,  0)                            AS value_change,
     ROUND(hhi, 4)                                                      AS hhi
@@ -78,7 +93,17 @@ WHERE src.is_current = TRUE
       SELECT 1 FROM holdings_dim prev
       WHERE  prev.cik     = src.cik
         AND  prev.cusip   = src.cusip
-        AND  prev.quarter < src.quarter
+        AND  prev.is_current = TRUE
+        AND  (
+            CAST(SUBSTR(prev.quarter, 3, 2) AS INTEGER)
+                < CAST(SUBSTR(src.quarter, 3, 2) AS INTEGER)
+            OR (
+                CAST(SUBSTR(prev.quarter, 3, 2) AS INTEGER)
+                    = CAST(SUBSTR(src.quarter, 3, 2) AS INTEGER)
+                AND CAST(SUBSTR(prev.quarter, 1, 1) AS INTEGER)
+                    < CAST(SUBSTR(src.quarter, 1, 1) AS INTEGER)
+            )
+        )
   )
 GROUP BY src.cusip, src.ticker, src.quarter
 ORDER BY new_buyer_count DESC;

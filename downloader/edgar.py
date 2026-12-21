@@ -11,6 +11,7 @@ from db.connection import (
     insert_filing, bulk_insert_holdings,
     upsert_manager, upsert_security, get_connection,
 )
+from quarters import filing_period_for_report, latest_complete_report_quarter
 
 
 def init_edgar():
@@ -98,8 +99,14 @@ def download_quarter(year: int, quarter: int, progress_callback=None) -> dict:
     """
     init_edgar()
 
-    print(f"Fetching 13F filing index for {quarter}Q{year}...")
-    filings = get_filings(year=year, quarter=quarter, form="13F-HR", amendments=False)
+    filing_year, filing_quarter = filing_period_for_report(year, quarter)
+    print(
+        f"Fetching 13F filings for report period {quarter}Q{year} "
+        f"(EDGAR index {filing_quarter}Q{filing_year})..."
+    )
+    filings = get_filings(
+        year=filing_year, quarter=filing_quarter, form="13F-HR", amendments=False
+    )
 
     if filings is None or filings.empty:
         print(f"No filings found for {quarter}Q{year}")
@@ -182,18 +189,12 @@ def download_all(start_year: int = None, start_quarter: int = None,
     if start_quarter is None:
         start_quarter = DATA_START_QUARTER
 
-    today = date.today()
-    if end_year is None:
-        # Most recent complete quarter
-        current_quarter = (today.month - 1) // 3 + 1
-        if current_quarter == 1:
-            end_year = today.year - 1
-            end_quarter = 4
-        else:
-            end_year = today.year
-            end_quarter = current_quarter - 1
-    if end_quarter is None:
-        end_quarter = 4
+    if end_year is None or end_quarter is None:
+        latest_year, latest_quarter = latest_complete_report_quarter()
+        if end_year is None:
+            end_year = latest_year
+        if end_quarter is None:
+            end_quarter = latest_quarter if end_year == latest_year else 4
 
     total_stats = {"filings": 0, "holdings": 0, "errors": 0, "skipped": 0}
 
@@ -231,16 +232,7 @@ def download_all(start_year: int = None, start_quarter: int = None,
 
 def download_recent(num_quarters: int = 2) -> dict:
     """Download the most recent N quarters of filings."""
-    today = date.today()
-    current_quarter = (today.month - 1) // 3 + 1
-
-    # Start from the most recent complete quarter
-    if current_quarter == 1:
-        end_year = today.year - 1
-        end_quarter = 4
-    else:
-        end_year = today.year
-        end_quarter = current_quarter - 1
+    end_year, end_quarter = latest_complete_report_quarter()
 
     # Go back num_quarters
     start_year = end_year

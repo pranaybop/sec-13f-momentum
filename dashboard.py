@@ -37,13 +37,32 @@ def q(sql, params=None):
     return con.execute(sql).df()
 
 
+def format_usd(amount) -> str:
+    """Format a dollar amount stored in holdings_raw.value."""
+    amount = float(amount or 0)
+    if abs(amount) >= 1e9:
+        return f"${amount/1e9:,.2f}B"
+    if abs(amount) >= 1e6:
+        return f"${amount/1e6:,.2f}M"
+    return f"${amount:,.0f}"
+
+
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 
 st.sidebar.title("📈 SEC 13F Tracker")
 
-quarters = q("SELECT DISTINCT quarter FROM holdings_raw ORDER BY quarter DESC")["quarter"].tolist()
+if not Path(DB_PATH).exists():
+    st.error("No database yet. Run: `python main.py init` then download a quarter.")
+    st.stop()
+
+quarters = q("""
+    SELECT DISTINCT quarter
+    FROM holdings_raw
+    ORDER BY CAST(SUBSTR(quarter, 3, 2) AS INTEGER) DESC,
+             CAST(SUBSTR(quarter, 1, 1) AS INTEGER) DESC
+""")["quarter"].tolist()
 if not quarters:
     st.error("No data yet. Run: `python main.py download --quarter 3Q24 --limit 200`")
     st.stop()
@@ -77,7 +96,7 @@ if page == "Overview":
     col1.metric("Managers", f"{filings_n:,}")
     col2.metric("Unique Securities", f"{unique_cusips:,}")
     col3.metric("Total Holdings", f"{holdings_n:,}")
-    col4.metric("Total Value ($K)", f"${total_value/1e6:,.0f}B" if total_value > 1e6 else f"${total_value/1e3:,.0f}M")
+    col4.metric("Total Value", format_usd(total_value))
 
     st.markdown("---")
 
@@ -87,26 +106,26 @@ if page == "Overview":
         SELECT company_name, cusip,
                COUNT(DISTINCT cik) AS holders,
                SUM(shares) AS total_shares,
-               SUM(value) AS total_value_k
+               SUM(value) AS total_value
         FROM holdings_raw
         WHERE quarter = ?
         GROUP BY company_name, cusip
-        ORDER BY total_value_k DESC
+        ORDER BY total_value DESC
         LIMIT 20
     """, [selected_quarter])
-    top_sec["total_value_B"] = (top_sec["total_value_k"] / 1e6).round(2)
+    top_sec["total_value_M"] = (top_sec["total_value"] / 1e6).round(2)
     top_sec = top_sec.rename(columns={
         "company_name": "Company", "cusip": "CUSIP",
         "holders": "Holders", "total_shares": "Shares",
-        "total_value_B": "Value ($B)"
+        "total_value_M": "Value ($M)"
     })
 
     col_left, col_right = st.columns([2, 3])
     with col_left:
-        st.dataframe(top_sec[["Company", "Holders", "Value ($B)"]].reset_index(drop=True), width="stretch")
+        st.dataframe(top_sec[["Company", "Holders", "Value ($M)"]].reset_index(drop=True), width="stretch")
     with col_right:
         fig = px.bar(
-            top_sec.head(15), x="Value ($B)", y="Company",
+            top_sec.head(15), x="Value ($M)", y="Company",
             orientation="h", color="Holders",
             color_continuous_scale="Blues",
             title="Top 15 by Total Institutional Value",
@@ -120,20 +139,21 @@ if page == "Overview":
     top_mgr = q("""
         SELECT m.name, h.cik,
                COUNT(DISTINCT h.cusip) AS positions,
-               SUM(h.value) AS portfolio_value_k
+               SUM(h.value) AS portfolio_value
         FROM holdings_raw h
         LEFT JOIN managers m ON h.cik = m.cik
         WHERE h.quarter = ?
         GROUP BY h.cik, m.name
-        ORDER BY portfolio_value_k DESC
+        ORDER BY portfolio_value DESC
         LIMIT 15
     """, [selected_quarter])
-    top_mgr["portfolio_value_B"] = (top_mgr["portfolio_value_k"] / 1e6).round(2)
+    top_mgr["name"] = top_mgr["name"].fillna(top_mgr["cik"])
+    top_mgr["portfolio_value_M"] = (top_mgr["portfolio_value"] / 1e6).round(2)
     fig2 = px.bar(
-        top_mgr, x="portfolio_value_B", y="name",
+        top_mgr, x="portfolio_value_M", y="name",
         orientation="h", color="positions",
         color_continuous_scale="Greens",
-        labels={"portfolio_value_B": "Portfolio Value ($B)", "name": "Manager", "positions": "Positions"},
+        labels={"portfolio_value_M": "Portfolio Value ($M)", "name": "Manager", "positions": "Positions"},
         title="Top 15 Managers by Reported Portfolio Size",
     )
     fig2.update_layout(yaxis={"categoryorder": "total ascending"}, height=450)
@@ -153,12 +173,12 @@ elif page == "Top Holdings":
         SELECT company_name AS company, cusip,
                COUNT(DISTINCT cik) AS holders,
                SUM(shares) AS total_shares,
-               ROUND(SUM(value) / 1e6, 2) AS value_B
+               ROUND(SUM(value) / 1e6, 2) AS value_M
         FROM holdings_raw
         WHERE quarter = ?
         GROUP BY company_name, cusip
         HAVING COUNT(DISTINCT cik) >= ?
-        ORDER BY holders DESC, value_B DESC
+        ORDER BY holders DESC, value_M DESC
         LIMIT ?
     """, [selected_quarter, min_holders, limit])
 
@@ -167,11 +187,11 @@ elif page == "Top Holdings":
         st.dataframe(df.reset_index(drop=True), width="stretch")
     with col2:
         fig = px.scatter(
-            df, x="holders", y="value_B",
+            df, x="holders", y="value_M",
             hover_name="company", size="total_shares",
             size_max=40, color="holders",
             color_continuous_scale="Viridis",
-            labels={"holders": "# Holders", "value_B": "Value ($B)"},
+            labels={"holders": "# Holders", "value_M": "Value ($M)"},
             title="Holders vs Value",
         )
         st.plotly_chart(fig, width="stretch")
@@ -186,19 +206,20 @@ elif page == "Top Managers":
     df = q("""
         SELECT m.name, h.cik,
                COUNT(DISTINCT h.cusip) AS positions,
-               ROUND(SUM(h.value) / 1e6, 2) AS portfolio_B
+               ROUND(SUM(h.value) / 1e6, 2) AS portfolio_M
         FROM holdings_raw h
         LEFT JOIN managers m ON h.cik = m.cik
         WHERE h.quarter = ?
         GROUP BY h.cik, m.name
-        ORDER BY portfolio_B DESC
+        ORDER BY portfolio_M DESC
         LIMIT 50
     """, [selected_quarter])
+    df["name"] = df["name"].fillna(df["cik"])
 
     st.dataframe(df.reset_index(drop=True), width="stretch")
 
     fig = px.treemap(
-        df.head(30), path=["name"], values="portfolio_B",
+        df.head(30), path=["name"], values="portfolio_M",
         color="positions", color_continuous_scale="RdBu",
         title="Manager Portfolio Size (top 30)",
     )
@@ -219,11 +240,13 @@ elif page == "Stock Lookup":
             SELECT company_name, cusip, quarter,
                    COUNT(DISTINCT cik) AS holders,
                    SUM(shares) AS total_shares,
-                   ROUND(SUM(value) / 1e6, 3) AS value_B
+                   ROUND(SUM(value) / 1e6, 3) AS value_M
             FROM holdings_raw
             WHERE UPPER(company_name) LIKE UPPER(?) OR cusip = ?
             GROUP BY company_name, cusip, quarter
-            ORDER BY quarter DESC, holders DESC
+            ORDER BY CAST(SUBSTR(quarter, 3, 2) AS INTEGER) DESC,
+                     CAST(SUBSTR(quarter, 1, 1) AS INTEGER) DESC,
+                     holders DESC
         """, [f"%{search}%", search])
 
         if df.empty:
@@ -257,12 +280,12 @@ elif page == "Manager Lookup":
         managers_df = q("""
             SELECT DISTINCT m.name, h.cik,
                    COUNT(DISTINCT h.cusip) AS positions,
-                   ROUND(SUM(h.value)/1e6, 2) AS portfolio_B
+                   ROUND(SUM(h.value)/1e6, 2) AS portfolio_M
             FROM holdings_raw h
             LEFT JOIN managers m ON h.cik = m.cik
             WHERE UPPER(m.name) LIKE UPPER(?) OR h.cik = ?
             GROUP BY m.name, h.cik
-            ORDER BY portfolio_B DESC
+            ORDER BY portfolio_M DESC
             LIMIT 10
         """, [f"%{search}%", search])
 
