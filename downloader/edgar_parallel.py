@@ -26,6 +26,7 @@ from db.connection import (
     upsert_manager, upsert_security,
 )
 from downloader.edgar import _parse_filing_to_records
+from quarters import filing_period_for_report, latest_complete_report_quarter
 
 
 # Workers should not exceed the SEC rate limit across all threads combined.
@@ -109,8 +110,15 @@ def download_quarter_parallel(year: int, quarter: int,
     """
     set_identity(SEC_IDENTITY)
 
-    print(f"Fetching 13F filing index for {quarter}Q{year}...", flush=True)
-    filings = get_filings(year=year, quarter=quarter, form="13F-HR", amendments=False)
+    filing_year, filing_quarter = filing_period_for_report(year, quarter)
+    print(
+        f"Fetching 13F filings for report period {quarter}Q{year} "
+        f"(EDGAR index {filing_quarter}Q{filing_year})...",
+        flush=True,
+    )
+    filings = get_filings(
+        year=filing_year, quarter=filing_quarter, form="13F-HR", amendments=False
+    )
 
     if filings is None or filings.empty:
         print(f"No filings found for {quarter}Q{year}")
@@ -189,15 +197,12 @@ def download_all_parallel(start_year: int = None, start_quarter: int = None,
     if start_quarter is None:
         start_quarter = DATA_START_QUARTER
 
-    today = date.today()
-    if end_year is None:
-        current_quarter = (today.month - 1) // 3 + 1
-        if current_quarter == 1:
-            end_year, end_quarter = today.year - 1, 4
-        else:
-            end_year, end_quarter = today.year, current_quarter - 1
-    if end_quarter is None:
-        end_quarter = 4
+    if end_year is None or end_quarter is None:
+        latest_year, latest_quarter = latest_complete_report_quarter()
+        if end_year is None:
+            end_year = latest_year
+        if end_quarter is None:
+            end_quarter = latest_quarter if end_year == latest_year else 4
 
     total_stats = {"filings": 0, "holdings": 0, "errors": 0, "skipped": 0}
     year, quarter = start_year, start_quarter
@@ -218,12 +223,7 @@ def download_all_parallel(start_year: int = None, start_quarter: int = None,
 
 def download_recent_parallel(num_quarters: int = 2) -> dict:
     """Parallel version of edgar.download_recent()."""
-    today = date.today()
-    current_quarter = (today.month - 1) // 3 + 1
-    if current_quarter == 1:
-        end_year, end_quarter = today.year - 1, 4
-    else:
-        end_year, end_quarter = today.year, current_quarter - 1
+    end_year, end_quarter = latest_complete_report_quarter()
 
     start_quarter = end_quarter - num_quarters + 1
     start_year = end_year

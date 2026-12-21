@@ -134,6 +134,10 @@ def save_ideas_to_db(ideas: list[dict]) -> int:
     inserted = 0
     with get_connection() as conn:
         for idea in ideas:
+            before = conn.execute(
+                "SELECT COUNT(*) AS n FROM vic_ideas WHERE vic_id = ?",
+                (idea["vic_id"],),
+            ).fetchone()
             conn.execute("""
                 INSERT INTO vic_ideas (
                     vic_id, ticker, company_name, author,
@@ -151,7 +155,8 @@ def save_ideas_to_db(ideas: list[dict]) -> int:
                 idea.get("url"),
                 idea.get("rating"),
             ))
-            inserted += 1
+            if not before or before.get("n", 0) == 0:
+                inserted += 1
 
     print(f"[VIC] Saved {inserted} ideas to database")
     return inserted

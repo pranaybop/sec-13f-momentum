@@ -44,8 +44,8 @@ def vic_author_accuracy() -> pd.DataFrame:
                 v.author,
                 v.idea_type,
                 v.publish_date,
-                CAST(SUBSTR(v.publish_date, 1, 4) AS INTEGER) AS pub_year,
-                (CAST(SUBSTR(v.publish_date, 6, 2) AS INTEGER) - 1) / 3 + 1 AS pub_quarter
+                YEAR(v.publish_date) AS pub_year,
+                CAST((MONTH(v.publish_date) - 1) / 3 + 1 AS INTEGER) AS pub_quarter
             FROM vic_ideas v
             WHERE v.publish_date IS NOT NULL
         ),
@@ -72,10 +72,10 @@ def vic_author_accuracy() -> pd.DataFrame:
                 END) * 100.0 / COUNT(*), 1
             ) AS accuracy_pct
         FROM next_q nq
-        LEFT JOIN v_momentum m
+        LEFT JOIN momentum_summary m
             ON nq.ticker = m.ticker
-            AND nq.next_year = m.year
-            AND nq.next_quarter = m.quarter
+            AND nq.next_year = CAST(SUBSTR(m.quarter, 3, 2) AS INTEGER) + 2000
+            AND nq.next_quarter = CAST(SUBSTR(m.quarter, 1, 1) AS INTEGER)
         WHERE m.ticker IS NOT NULL
         GROUP BY nq.author
         HAVING total_ideas >= 3

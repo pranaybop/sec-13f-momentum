@@ -38,19 +38,35 @@ def close_persistent_conn():
         _persistent_conn = None
 
 
-def get_conn() -> duckdb.DuckDBPyConnection:
+def get_conn(readonly: bool = False) -> duckdb.DuckDBPyConnection:
     """Return a DuckDB connection. If a persistent connection is active,
     returns a no-close wrapper around it. Otherwise opens a new connection."""
     if _persistent_conn is not None:
         return _NoCloseWrapper(_persistent_conn)
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    if readonly and os.path.exists(DB_PATH):
+        return duckdb.connect(DB_PATH, read_only=True)
     return duckdb.connect(DB_PATH)
 
+def refresh_views(con=None):
+    """Create or replace analytical views from views.sql."""
+    owns_connection = con is None
+    if owns_connection:
+        con = get_conn()
+    views_path = os.path.join(os.path.dirname(__file__), "views.sql")
+    with open(views_path) as fh:
+        con.execute(fh.read())
+    if owns_connection:
+        con.close()
+
+
 def init_db():
-    """Initialize the database schema from schema.sql."""
+    """Initialize the database schema from schema.sql and create views."""
     con = get_conn()
     schema_path = os.path.join(os.path.dirname(__file__), "schema.sql")
-    con.execute(open(schema_path).read())
+    with open(schema_path) as fh:
+        con.execute(fh.read())
+    refresh_views(con)
     con.close()
     print(f"Database initialized at {DB_PATH}")
 
@@ -63,7 +79,7 @@ def bulk_insert(table: str, df):
 
 def run_query(sql: str, params=None):
     """Run a SQL query and return results as a pandas DataFrame."""
-    con = get_conn()
+    con = get_conn(readonly=True)
     result = con.execute(sql, params or []).df()
     con.close()
     return result
@@ -116,11 +132,11 @@ def get_connection(readonly=False):
             return [dict(zip(cols, r)) for r in rows] if cols else rows
         def close(self):
             self.conn.close()
-    return DuckDBConnection(get_conn())
+    return DuckDBConnection(get_conn(readonly=readonly))
 
 def execute_query(sql: str, params: tuple = (), fetchall: bool = True):
     """Execute a read query and return results as list of dicts."""
-    con = get_conn()
+    con = get_conn(readonly=True)
     df = con.execute(sql, list(params) if params else []).df()
     con.close()
     records = df.to_dict("records")
@@ -176,36 +192,77 @@ def bulk_insert_holdings(holdings: list[dict], cik_or_filing_id):
     edgar.py passes the return value of insert_filing() as cik_or_filing_id,
     which is now the CIK string. Holdings from edgar.py don't carry a 'cik'
     field themselves, so we use this parameter as the fallback CIK.
+
+    PUT/CALL rows are skipped. Remaining lots are aggregated to one row per
+    (cik, cusip, quarter) so later SCD2 merges stay idempotent.
     """
+    if not holdings:
+        return
+
     fallback_cik = str(cik_or_filing_id) if cik_or_filing_id else ""
-    con = get_conn()
+    aggregated = {}
     for h in holdings:
-        cik = h.get("cik") or fallback_cik
-        # Derive quarter string from the holding's report_date if not set
+        put_call = str(h.get("put_call") or "").strip().upper()
+        if put_call in {"PUT", "CALL"}:
+            continue
+
+        cik = str(h.get("cik") or fallback_cik)
         quarter = h.get("quarter", "")
-        if not quarter and h.get("report_date"):
-            rd = str(h["report_date"])
+        report_date = h.get("report_date")
+        if not quarter and report_date:
+            rd = str(report_date)
             try:
                 month = int(rd.split("-")[1])
                 yr = int(rd.split("-")[0])
                 q = (month - 1) // 3 + 1
                 quarter = f"{q}Q{str(yr)[-2:]}"
             except Exception:
-                pass
-        con.execute("""
-            INSERT INTO holdings_raw (
-                cik, cusip, ticker, company_name, shares, value, quarter, report_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, [
-            cik,
-            h.get("cusip"),
-            h.get("ticker", ""),
-            h.get("name_of_issuer", ""),
-            h.get("shares", 0),
-            h.get("value_thousands", 0),
-            quarter,
-            h.get("report_date"),
-        ])
+                quarter = ""
+
+        cusip = h.get("cusip") or ""
+        key = (cik, cusip, quarter)
+        shares = h.get("shares") or 0
+        value = h.get("value_thousands", h.get("value", 0)) or 0
+        try:
+            shares = int(shares)
+        except (TypeError, ValueError):
+            shares = 0
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = 0
+
+        if key not in aggregated:
+            aggregated[key] = {
+                "cik": cik,
+                "cusip": cusip,
+                "ticker": h.get("ticker") or "",
+                "company_name": h.get("name_of_issuer") or h.get("company_name") or "",
+                "shares": shares,
+                "value": value,
+                "quarter": quarter,
+                "report_date": report_date,
+            }
+        else:
+            aggregated[key]["shares"] += shares
+            aggregated[key]["value"] += value
+            if not aggregated[key]["ticker"] and h.get("ticker"):
+                aggregated[key]["ticker"] = h.get("ticker")
+
+    if not aggregated:
+        return
+
+    import pandas as pd
+    df = pd.DataFrame(list(aggregated.values()))
+    con = get_conn()
+    con.register("_holdings_df", df)
+    con.execute("""
+        INSERT INTO holdings_raw (
+            cik, cusip, ticker, company_name, shares, value, quarter, report_date
+        )
+        SELECT cik, cusip, ticker, company_name, shares, value, quarter, report_date
+        FROM _holdings_df
+    """)
     con.close()
 
 def upsert_manager(cik: str, name: str, filing_date: str = None):

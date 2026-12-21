@@ -1,4 +1,8 @@
 from db.connection import run_query, execute_query
+from quarters import quarter_sort_sql, quarter_str
+
+_QUARTER_ORDER = quarter_sort_sql("quarter")
+
 
 def get_momentum(quarter: str, min_holders: int = 5, limit: int = 30):
     return run_query("""
@@ -11,19 +15,58 @@ def get_momentum(quarter: str, min_holders: int = 5, limit: int = 30):
         LIMIT ?
     """, [quarter, min_holders, limit])
 
-def get_screened(quarter: str):
-    return run_query(
-        "SELECT * FROM screened_momentum WHERE quarter = ?", [quarter]
-    )
+def get_screened(quarter: str, min_holders: int = 10, min_change: int = 3,
+                 max_hhi: float = 0.15, limit: int = 30):
+    return run_query("""
+        SELECT *
+        FROM momentum_summary
+        WHERE quarter = ?
+          AND holder_count >= ?
+          AND holder_change >= ?
+          AND hhi <= ?
+        ORDER BY holder_change DESC
+        LIMIT ?
+    """, [quarter, min_holders, min_change, max_hhi, limit])
+
+def resolve_cusips(query: str) -> list[str]:
+    """Resolve a ticker, CUSIP, or issuer name to matching CUSIPs."""
+    q = query.strip()
+    rows = execute_query("""
+        SELECT DISTINCT cusip
+        FROM holder_counts
+        WHERE UPPER(COALESCE(ticker, '')) = UPPER(?)
+           OR cusip = ?
+        UNION
+        SELECT DISTINCT cusip
+        FROM holdings_raw
+        WHERE cusip = ?
+           OR UPPER(company_name) = UPPER(?)
+           OR UPPER(company_name) LIKE UPPER(?)
+    """, (q, q, q, q, f"%{q}%"))
+    return [r["cusip"] for r in rows if r.get("cusip")]
+
 
 def get_history(ticker: str, periods: int = 8):
-    return run_query("""
-        SELECT quarter, holder_count, holder_change, holder_change_pct
-        FROM momentum_summary
-        WHERE ticker = ?
-        ORDER BY quarter DESC
+    cusips = resolve_cusips(ticker)
+    if not cusips:
+        import pandas as pd
+        return pd.DataFrame(columns=["cusip", "ticker", "quarter", "holder_count", "holder_change", "holder_change_pct"])
+    placeholders = ", ".join(["?"] * len(cusips))
+    return run_query(f"""
+        SELECT
+            h.cusip,
+            h.ticker,
+            h.quarter,
+            h.holder_count,
+            m.holder_change,
+            m.holder_change_pct
+        FROM holder_counts h
+        LEFT JOIN momentum_summary m
+          ON m.cusip = h.cusip AND m.quarter = h.quarter
+        WHERE h.cusip IN ({placeholders})
+        ORDER BY {_QUARTER_ORDER.replace("quarter", "h.quarter")} DESC
         LIMIT ?
-    """, [ticker.upper(), periods])
+    """, [*cusips, periods])
 
 def get_stats():
     return run_query("""
@@ -31,24 +74,27 @@ def get_stats():
         UNION ALL SELECT 'holdings_dim',    COUNT(*) FROM holdings_dim
         UNION ALL SELECT 'securities_dim',  COUNT(*) FROM securities_dim
         UNION ALL SELECT 'managers',        COUNT(*) FROM managers
+        UNION ALL SELECT 'filings_index',   COUNT(*) FROM filings_index
     """)
 
 def get_manager_holdings(cik: str):
-    return run_query("""
+    return run_query(f"""
         SELECT cusip, ticker, quarter, shares, value
         FROM holdings_dim
         WHERE cik = ? AND is_current = TRUE
-        ORDER BY value DESC
+        ORDER BY {_QUARTER_ORDER} DESC, value DESC
     """, [cik])
 
-def get_new_positions(quarter: str):
+def get_new_positions(quarter: str, limit: int = 30):
     return run_query(
-        "SELECT * FROM new_positions WHERE quarter = ?", [quarter]
+        "SELECT * FROM new_positions WHERE quarter = ? LIMIT ?",
+        [quarter, limit],
     )
 
-def get_top_accumulated(quarter: str):
+def get_top_accumulated(quarter: str, limit: int = 30):
     return run_query(
-        "SELECT * FROM top_accumulated WHERE quarter = ?", [quarter]
+        "SELECT * FROM top_accumulated WHERE quarter = ? LIMIT ?",
+        [quarter, limit],
     )
 
 
@@ -75,12 +121,15 @@ def get_holder_counts(ticker: str = None, cusip: str = None,
         params.append(end_year)
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    return execute_query(f"SELECT * FROM holder_counts {where} ORDER BY quarter", tuple(params))
+    return execute_query(
+        f"SELECT * FROM holder_counts {where} ORDER BY {_QUARTER_ORDER}",
+        tuple(params),
+    )
 
 
 def get_momentum_pct(year: int, quarter: int, min_holders: int = 5, limit: int = 50):
     """Get stocks with biggest percentage increase in holders."""
-    q_str = f"{quarter}Q{str(year)[-2:]}"
+    q_str = quarter_str(year, quarter)
     return run_query("""
         SELECT * FROM momentum_summary
         WHERE quarter = ?
@@ -93,21 +142,42 @@ def get_momentum_pct(year: int, quarter: int, min_holders: int = 5, limit: int =
 
 def get_stock_history(ticker: str, periods: int = 8):
     """Get full ownership timeline for a stock (last N quarters)."""
-    return execute_query("""
-        SELECT * FROM holder_counts
-        WHERE ticker = ?
-        ORDER BY quarter DESC
-        LIMIT ?
-    """, (ticker.upper(), periods))
+    df = get_history(ticker, periods)
+    return df.to_dict("records") if df is not None and not df.empty else []
 
 
 def get_concentration_score(cusip: str, year: int, quarter: int) -> dict:
     """Return Herfindahl index for holder concentration from the pre-computed view."""
-    q_str = f"{quarter}Q{str(year)[-2:]}"
+    q_str = quarter_str(year, quarter)
     result = run_query("""
-        SELECT hhi FROM holder_counts
+        SELECT holder_count, hhi FROM holder_counts
         WHERE cusip = ? AND quarter = ?
     """, [cusip, q_str])
     if result.empty:
         return {"num_holders": 0, "herfindahl_index": None}
-    return {"num_holders": 0, "herfindahl_index": result.iloc[0]["hhi"]}
+    return {
+        "num_holders": int(result.iloc[0]["holder_count"]),
+        "herfindahl_index": result.iloc[0]["hhi"],
+    }
+
+
+def get_vic_overlap(year: int, quarter: int):
+    """Return 13F momentum rows that also appear as VIC ideas."""
+    q_str = quarter_str(year, quarter)
+    return execute_query("""
+        SELECT
+            m.ticker,
+            COALESCE(NULLIF(m.ticker, ''), m.cusip) AS name_of_issuer,
+            m.holder_count AS unique_holders,
+            m.holder_change,
+            m.holder_change_pct,
+            v.author AS vic_author,
+            v.idea_type AS vic_type,
+            v.publish_date AS vic_date,
+            v.company_name AS vic_title
+        FROM momentum_summary m
+        JOIN vic_ideas v
+          ON UPPER(COALESCE(m.ticker, '')) = UPPER(v.ticker)
+        WHERE m.quarter = ?
+        ORDER BY m.holder_change DESC
+    """, (q_str,))
